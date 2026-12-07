@@ -31,12 +31,27 @@ return [
         ],
     ],
 
-    // Firebase Cloud Messaging (push notifications). The service account file is a
-    // secret: keep it out of git (storage/app is ignored).
+    // Live "check now" signal through the socket.io server (signaling-server), for
+    // browsers without push. Both sides must share the same secret; empty = off.
+    'realtime' => [
+        'url' => env('REALTIME_URL', 'http://127.0.0.1:3000'),
+        'secret' => env('REALTIME_SECRET'),
+    ],
+
+    // Firebase Cloud Messaging (push notifications). The service account is a
+    // secret: it lives in .env only. The private key keeps its "\n" escapes there.
     'fcm' => [
-        // Path to the service account JSON, absolute or relative to the project root
+        'project_id' => env('FIREBASE_PROJECT_ID'),
+        'client_email' => env('FIREBASE_CLIENT_EMAIL'),
+        'private_key' => env('FIREBASE_PRIVATE_KEY'),
+
+        // Optional fallback: path to the service account JSON file, absolute or
+        // relative to the project root (used only when the values above are empty)
         'credentials' => (function () {
-            $path = env('FIREBASE_CREDENTIALS', 'storage/app/firebase/service-account.json');
+            $path = env('FIREBASE_CREDENTIALS');
+            if (!$path) {
+                return null;
+            }
 
             return preg_match('#^([a-zA-Z]:)?[\\/]#', $path) ? $path : base_path($path);
         })(),

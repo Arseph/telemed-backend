@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Notification;
 use App\Http\Controllers\Controller;
 use App\Models\DeviceToken;
 use App\Models\UserNotification;
+use App\Services\NotificationService;
 use Illuminate\Http\Request;
 
 /**
@@ -54,6 +55,8 @@ class UserNotificationController extends Controller
         $limit = min(max((int) $request->query('limit', 30), 1), 100);
 
         return response()->json([
+            // socket.io room for live "check now" signals (null when realtime is off)
+            'channel' => NotificationService::channelFor($userId),
             'notifications' => UserNotification::where('user_id', $userId)
                 ->latest('id')
                 ->limit($limit)

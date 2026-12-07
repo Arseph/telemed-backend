@@ -10,10 +10,10 @@ use RuntimeException;
 /**
  * Minimal Firebase Cloud Messaging (HTTP v1) client.
  *
- * Authenticates with the service account file (FIREBASE_CREDENTIALS, default
- * storage/app/firebase/service-account.json, never committed): a JWT signed with
- * its private key is exchanged for a one-hour OAuth access token, cached in the
- * file cache. No SDK dependency.
+ * Authenticates with the service account from .env (FIREBASE_PROJECT_ID,
+ * FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY; or the JSON file named by
+ * FIREBASE_CREDENTIALS): a JWT signed with its private key is exchanged for a
+ * one-hour OAuth access token, cached in the file cache. No SDK dependency.
  */
 class FcmClient
 {
@@ -21,7 +21,7 @@ class FcmClient
 
     private ?array $credentials = null;
 
-    /** True when the service account file is present and readable. */
+    /** True when the service account is set in .env (or its file is readable). */
     public function configured(): bool
     {
         try {
@@ -75,16 +75,29 @@ class FcmClient
         if ($this->credentials) {
             return $this->credentials;
         }
-        $path = config('services.fcm.credentials');
-        if (!$path || !is_readable($path)) {
-            throw new RuntimeException('Firebase service account file not found: ' . $path);
-        }
-        $json = json_decode(file_get_contents($path), true);
-        if (empty($json['client_email']) || empty($json['private_key']) || empty($json['project_id'])) {
-            throw new RuntimeException('Firebase service account file is incomplete.');
+        $creds = [
+            'project_id' => config('services.fcm.project_id'),
+            'client_email' => config('services.fcm.client_email'),
+            'private_key' => config('services.fcm.private_key'),
+        ];
+
+        // Fallback: the service account JSON file
+        if (empty($creds['project_id']) && empty($creds['client_email']) && empty($creds['private_key'])) {
+            $path = config('services.fcm.credentials');
+            if (!$path || !is_readable($path)) {
+                throw new RuntimeException('Firebase is not configured: set FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY in .env.');
+            }
+            $creds = json_decode(file_get_contents($path), true) ?: [];
         }
 
-        return $this->credentials = $json;
+        if (empty($creds['client_email']) || empty($creds['private_key']) || empty($creds['project_id'])) {
+            throw new RuntimeException('Firebase service account is incomplete: FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY are all needed.');
+        }
+
+        // In .env the key's line breaks are written as \n
+        $creds['private_key'] = str_replace('\n', "\n", $creds['private_key']);
+
+        return $this->credentials = $creds;
     }
 
     private function cacheKey(): string

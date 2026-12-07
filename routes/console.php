@@ -14,3 +14,8 @@ Artisan::command('inspire', function () {
 // scheduler keeps its overlap locks in the file cache.
 Illuminate\Support\Facades\Schedule::useCache('file');
 Illuminate\Support\Facades\Schedule::command('teleconsult:remind')->everyMinute()->withoutOverlapping();
+
+// Old notifications and devices not seen for 90 days, so neither table grows forever
+Illuminate\Support\Facades\Schedule::command('model:prune', [
+    '--model' => [App\Models\UserNotification::class, App\Models\DeviceToken::class],
+])->dailyAt('02:00')->withoutOverlapping();

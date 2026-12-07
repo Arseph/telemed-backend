@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\DeviceToken;
 use App\Models\UserNotification;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -13,6 +14,10 @@ use Illuminate\Support\Facades\Log;
  * - Web browsers get a data-only message. The app shows it while open (and
  *   refreshes its lists); the service worker shows it when the tab is closed.
  * - The Android app gets a notification message, shown by the system tray.
+ *
+ * - Every open Telemed tab also gets a live "check now" signal through the socket.io
+ *   server (no content, no browser permission needed), so the bell and the in-app
+ *   toast update at once even where push is off.
  *
  * Never throws: a failed push must not undo the action that caused it.
  */
@@ -41,9 +46,39 @@ class NotificationService
             return null;
         }
 
+        $this->signal($userId);
         $this->push($notification);
 
         return $notification;
+    }
+
+    /**
+     * The user's private socket.io room: unguessable without the shared secret, so
+     * nobody can listen for someone else's signals. Null when realtime is off.
+     */
+    public static function channelFor(int $userId): ?string
+    {
+        $secret = config('services.realtime.secret');
+
+        return $secret ? hash_hmac('sha256', 'notifications:' . $userId, $secret) : null;
+    }
+
+    /** Tell the user's open tabs to fetch their notifications now. */
+    private function signal(int $userId): void
+    {
+        $channel = self::channelFor($userId);
+        if (!$channel) {
+            return;
+        }
+
+        try {
+            Http::connectTimeout(1)->timeout(2)
+                ->withHeaders(['X-Realtime-Secret' => config('services.realtime.secret')])
+                ->post(rtrim(config('services.realtime.url'), '/') . '/internal/notify', ['room' => $channel]);
+        } catch (\Throwable $e) {
+            // Socket server down: tabs still find it on their next check
+            Log::info('Realtime signal failed: ' . $e->getMessage());
+        }
     }
 
     private function push(UserNotification $n): void

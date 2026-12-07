@@ -27,7 +27,7 @@ class ProfileCtrl extends Controller
 {
     public function me() {
         $user = Auth::user();
-        $user->load('facility:id,facilityname');
+        $user->load(['facility:id,facilityname', 'doccat:id,category_name']);
         return response()->json($user);
     }
 
@@ -73,7 +73,7 @@ class ProfileCtrl extends Controller
             'email' => ['required', 'email', Rule::unique('users')->ignore($user->id)],
         ]);
         $user->update($validated);
-        $user->load('facility:id,facilityname');
+        $user->load(['facility:id,facilityname', 'doccat:id,category_name']);
         return response()->json(['message' => 'Profile saved successfully!', 'user' => $user]);
     }
 

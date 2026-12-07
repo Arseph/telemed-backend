@@ -309,7 +309,7 @@ class PatientController extends Controller
         $screenid = $req->id;
         unset($data['screen_id']);
         unset($data['list_name_occa']);
-        Teleconsult::find($req->meeting_id)->update(["is_started" => 1]);
+        Teleconsult::find($req->meeting_id)?->update(["is_started" => 1]);
         $tel = CovidScreening::where('meeting_id', $req->meeting_id)->first();
         if($screenid || $tel) {
             $id = $screenid ? $screenid : $tel->id;
@@ -346,7 +346,7 @@ class PatientController extends Controller
         unset($data['scrumee']);
         unset($data['oro_naso_swabee']);
         unset($data['spe_othersee']);
-        Teleconsult::find($req->meeting_id)->update(["is_started" => 1]);
+        Teleconsult::find($req->meeting_id)?->update(["is_started" => 1]);
         $tel = CovidAssessment::where('meeting_id', $req->meeting_id)->first();
         if($assessid || $tel) {
             $id = $assessid ? $assessid : $tel->id;
@@ -383,7 +383,7 @@ class PatientController extends Controller
     }
 
     public function planStore(Request $req) {
-        Teleconsult::find($req->meeting_id)->update(["is_started" => 1]);
+        Teleconsult::find($req->meeting_id)?->update(["is_started" => 1]);
         $signature = $req->signaturephy ? public_path('signatures').'/'.$req->signaturephy : '';
         $unlink = $signature ? File::delete($signature) : '';
         $sign = $req->signature;
@@ -406,7 +406,7 @@ class PatientController extends Controller
     }
 
     public function demographicStore(Request $req) {
-       Teleconsult::find($req->meeting_id)->update(["is_started" => 1]);
+       Teleconsult::find($req->meeting_id)?->update(["is_started" => 1]);
        $tel = DemoProfile::where('meeting_id', $req->meeting_id)->first();
        if($req->id || $tel) {
         $data = $req->all();
@@ -417,7 +417,7 @@ class PatientController extends Controller
        }
     }
     public function phyExamStore(Request $req) {
-        Teleconsult::find($req->meeting_id)->update(["is_started" => 1]);
+        Teleconsult::find($req->meeting_id)?->update(["is_started" => 1]);
        $tel = PhysicalExam::where('meeting_id', $req->meeting_id)->first();
        if($req->id || $tel) {
         $id = $req->id ? $req->id : $tel->id;

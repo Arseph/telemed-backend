@@ -12,6 +12,18 @@ class Teleconsult extends Model implements Auditable
     protected $table = 'teleconsults';
     protected $guarded = [];
 
+    /**
+     * A teleconsult put on hold by the physician's emergency/unavailability is
+     * back in their Pending queue, so it is hidden from every list, the calendar,
+     * start/join and slot checks. Use withoutGlobalScope('notOnHold') to reach it.
+     */
+    protected static function booted(): void
+    {
+        static::addGlobalScope('notOnHold', function ($query) {
+            $query->where('teleconsults.on_hold', 0);
+        });
+    }
+
     // public function patient() {
     // 	return $this->hasOne(Patient::class, 'id', 'patient_id');
     // }

@@ -31,4 +31,15 @@ return [
         ],
     ],
 
+    // Firebase Cloud Messaging (push notifications). The service account file is a
+    // secret: keep it out of git (storage/app is ignored).
+    'fcm' => [
+        // Path to the service account JSON, absolute or relative to the project root
+        'credentials' => (function () {
+            $path = env('FIREBASE_CREDENTIALS', 'storage/app/firebase/service-account.json');
+
+            return preg_match('#^([a-zA-Z]:)?[\\/]#', $path) ? $path : base_path($path);
+        })(),
+    ],
+
 ];

@@ -26,6 +26,8 @@ use App\Http\Controllers\Superadmin\LabRequestCtrl;
 use App\Http\Controllers\Superadmin\ManageController as SuperadminManageController;
 use App\Http\Controllers\Tele\TeleController;
 use App\Http\Controllers\Tele\DashboardController;
+use App\Http\Controllers\Tele\ScheduleController;
+use App\Http\Controllers\Notification\UserNotificationController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
@@ -101,6 +103,23 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
 
     // Admin statistics dashboard (superadmin only, checked in the controller)
     Route::get('dashboard/stats', [DashboardController::class, 'stats']);
+
+    // Physician availability and scheduling
+    Route::get('schedule', [ScheduleController::class, 'show']);
+    Route::put('schedule/availability', [ScheduleController::class, 'saveAvailability']);
+    Route::post('schedule/days-off', [ScheduleController::class, 'addDayOff']);
+    Route::delete('schedule/days-off/{id}', [ScheduleController::class, 'removeDayOff'])->whereNumber('id');
+    Route::get('schedule/slots', [ScheduleController::class, 'slots']);
+    Route::get('schedule/physicians', [ScheduleController::class, 'availablePhysicians']);
+    Route::get('schedule/physicians/{id}', [ScheduleController::class, 'physicianSchedule'])->whereNumber('id');
+
+    // Notifications: Firebase device tokens and the bell's history
+    Route::post('notifications/token', [UserNotificationController::class, 'registerToken']);
+    Route::delete('notifications/token', [UserNotificationController::class, 'unregisterToken']);
+    Route::get('notifications', [UserNotificationController::class, 'index']);
+    Route::post('notifications/read', [UserNotificationController::class, 'markRead']);
+    Route::post('notifications/read-all', [UserNotificationController::class, 'markAllRead']);
+    Route::delete('notifications/{id}', [UserNotificationController::class, 'destroy'])->whereNumber('id');
 
     // Admin Module
     Route::get('admin/support', [AdminHomeController::class, 'index']);

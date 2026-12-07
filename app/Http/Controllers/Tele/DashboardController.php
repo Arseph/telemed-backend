@@ -33,6 +33,7 @@ class DashboardController extends Controller
             ->selectRaw('COUNT(*) AS total')
             ->selectRaw('SUM(is_finished = 1) AS finished')
             ->selectRaw('SUM(COALESCE(is_finished, 0) <> 1 AND date_meeting >= ?) AS upcoming', [$today])
+            ->where('on_hold', 0)
             ->first();
 
         // Last 12 calendar months including this one, with empty months filled in
@@ -42,6 +43,7 @@ class DashboardController extends Controller
             ->selectRaw("DATE_FORMAT(date_meeting, '%Y-%m') AS month")
             ->selectRaw('COUNT(*) AS total')
             ->selectRaw('SUM(is_finished = 1) AS finished')
+            ->where('on_hold', 0)
             ->where('date_meeting', '>=', $start->toDateString())
             ->where('date_meeting', '<', Carbon::today()->startOfMonth()->addMonth()->toDateString())
             ->groupBy('month')

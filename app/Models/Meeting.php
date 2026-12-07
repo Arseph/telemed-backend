@@ -10,6 +10,14 @@ class Meeting extends Model implements Auditable
     protected $table = 'teleconsults';
     protected $guarded = array();
 
+    // Same rule as Teleconsult: consults put on hold by an emergency are hidden
+    protected static function booted(): void
+    {
+        static::addGlobalScope('notOnHold', function ($query) {
+            $query->where('teleconsults.on_hold', 0);
+        });
+    }
+
     public function patient() {
     	return $this->hasOne(Patient::class, 'id', 'patient_id');
     }

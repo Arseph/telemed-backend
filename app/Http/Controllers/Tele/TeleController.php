@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\Tele;
 
 use App\Events\AcDecReq;
-use App\Helpers\PusherHelper;
 use App\Http\Controllers\Controller;
 use App\Models\Countries;
 use App\Models\Region;
@@ -41,6 +40,9 @@ use App\Models\DiagnosisAssessment;
 use App\Models\PlanManagement;
 
 use App\Models\PatientV2;
+use App\Services\NotificationService;
+use App\Services\PhysicianScheduleService;
+use Illuminate\Validation\ValidationException;
 
 class TeleController extends Controller
 {
@@ -100,8 +102,8 @@ class TeleController extends Controller
             $date_start = date('Y-m-d', strtotime(explode(' - ', $request->date_range_req)[0]));
             $date_end = date('Y-m-d', strtotime(explode(' - ', $request->date_range_req)[1]));
             $data_req = $data_req->where(function ($q) use ($date_start, $date_end) {
-                $q->whereDate('pending_meetings.datefrom', '>=', $date_start);
-                $q->whereDate('pending_meetings.datefrom', '<=', $date_end);
+                $q->whereDate('pending_meetings.sched_date', '>=', $date_start);
+                $q->whereDate('pending_meetings.sched_date', '<=', $date_end);
             });
         }
         $status_req = $request->view_all_req ? '' : ($request->status_req ? $request->status_req : 'Pending');
@@ -164,42 +166,86 @@ class TeleController extends Controller
         ]);
     }
 
-    public function schedTeleStore(Request $req)
+    /**
+     * Create (or edit, with meeting_id) a teleconsultation request. The requester
+     * must pick a free slot from the physician's availability; the slot is held
+     * while the request is Pending.
+     */
+    public function schedTeleStore(Request $req, PhysicianScheduleService $schedule)
     {
-        $req->validate([
-            'doctor_id' => 'required',
+        $validated = $req->validate([
+            'doctor_id' => ['required', 'integer'],
+            'patient_id' => ['required', 'integer', 'exists:tbl_master_patient,id'],
+            'title' => ['required', 'string', 'max:255'],
+            'sched_date' => ['required', 'date_format:Y-m-d'],
+            'sched_from' => ['required', 'date_format:H:i'],
+            'meeting_id' => ['nullable', 'integer'],
         ]);
 
         $user = Auth::user();
 
-        $data = $req->except('meeting_id');
-        $data['user_id'] = $user->id;
-        $data['status'] = 'Pending';
-
+        $existing = null;
         if ($req->meeting_id) {
-            $meet = PendingMeeting::find($req->meeting_id);
+            $existing = PendingMeeting::where('id', $req->meeting_id)->where('user_id', $user->id)->where('status', 'Pending')->first();
 
-            if (!$meet) {
-                return response()->json(
-                    [
-                        'message' => 'Meeting not found',
-                    ],
-                    404,
-                );
+            if (!$existing) {
+                return response()->json(['message' => 'Meeting not found'], 404);
             }
-
-            $meet->update($data);
-        } else {
-            $meet = PendingMeeting::create($data);
+            // Put back on hold by the physician's emergency: only the physician
+            // re-confirms or rejects it, the requester can't move it elsewhere
+            if ($existing->meet_id) {
+                return response()->json(['message' => 'This teleconsultation is waiting for the physician to re-confirm it and can\'t be edited.'], 409);
+            }
         }
 
-        // Trigger AFTER successful save
-        PusherHelper::trigger('my-channel.' . $req->doctor_id, 'my-event.' . $req->doctor_id, [
-            'title' => 'New Teleconsultation Request',
-            'subtitle' => optional($user->facility)->facilityname,
-            'time' => Carbon::now()->toDateTimeString(),
-            'isSeen' => false,
-        ]);
+        // Only receiving physicians can be requested, and never yourself
+        if ((int) $validated['doctor_id'] === (int) $user->id || !PhysicianScheduleService::physicianQuery()->whereKey($validated['doctor_id'])->exists()) {
+            throw ValidationException::withMessages(['doctor_id' => 'Pick an available physician.']);
+        }
+
+        $meet = DB::transaction(function () use ($validated, $user, $existing, $schedule) {
+            // Serialize bookings per physician so two requesters cannot take the same slot.
+            $doctor = User::whereKey($validated['doctor_id'])->lockForUpdate()->first();
+
+            $slot = $schedule->findFreeSlot((int) $validated['doctor_id'], $validated['sched_date'], $validated['sched_from'], $existing?->id);
+            if (!$slot) {
+                throw ValidationException::withMessages([
+                    'sched_from' => 'That time is no longer available. Please pick another slot.',
+                ]);
+            }
+
+            $data = [
+                'user_id' => $user->id,
+                'doctor_id' => $validated['doctor_id'],
+                // The physician's own facility and specialty, not whatever the client sent
+                'facility_id' => $doctor->facility_id,
+                'tele_cate_id' => $doctor->doc_cat_id,
+                'patient_id' => $validated['patient_id'],
+                'title' => $validated['title'],
+                'sched_date' => $validated['sched_date'],
+                'sched_from' => $slot['from'],
+                'sched_to' => $slot['to'],
+                'status' => 'Pending',
+            ];
+
+            if ($existing) {
+                $existing->update($data);
+
+                return $existing;
+            }
+
+            return PendingMeeting::create($data);
+        });
+
+        // Notify AFTER successful save
+        app(NotificationService::class)->notify(
+            (int) $meet->doctor_id,
+            'request',
+            'New Teleconsultation Request',
+            trim(optional($user->facility)->facilityname . ' · ' . Carbon::parse($meet->sched_date)->format('M j') . ', ' . Carbon::parse($meet->sched_from)->format('g:i A'), ' ·'),
+            '/homes?tab=pending&request=' . $meet->id, // opens its Set Schedule dialog
+            ['request_id' => $meet->id],
+        );
 
         return response()->json([
             'message' => 'Teleconsultation scheduled successfully',
@@ -792,65 +838,152 @@ class TeleController extends Controller
         ]);
     }
 
-    public function acceptDeclineMeeting($id, Request $req)
+    /**
+     * Accept (schedule) or decline a Pending request addressed to me.
+     * On accept the requested slot is used unless the physician sends another
+     * date/time; either way it must not clash with the physician's other
+     * teleconsults, held requests or unavailability. A reason is required to
+     * decline. The status check, the booking and the status change happen in one
+     * locked transaction; notifications go out only after it commits.
+     */
+    public function acceptDeclineMeeting($id, Request $req, PhysicianScheduleService $schedule)
     {
         $user = Auth::user();
         $userfac = $user->facility?->facilityname;
-        $meet = PendingMeeting::find($id);
+        $req->validate([
+            'action' => ['required', 'in:Accept,Declined'],
+            'date_from' => ['nullable', 'date_format:Y-m-d'],
+            'time' => ['nullable', 'date_format:H:i'],
+            'duration' => ['nullable', 'integer', 'min:5', 'max:240'],
+            // The requester sees why their request was rejected (pending_meetings.remarks is varchar 255)
+            'remarks' => ['nullable', 'required_if:action,Declined', 'string', 'max:255'],
+        ], [
+            'remarks.required_if' => 'Please give a reason for rejecting this request.',
+        ]);
+
         $action = $req->action;
-        $date = date('Y-m-d', strtotime($req->date_from));
-        $time = date('H:i:s', strtotime($req->time));
-        $endtime = Carbon::parse($time)->addMinutes((int) $req->duration)->format('H:i:s');
-        $patient = $meet->patient->lname . ', ' . $meet->patient->fname . ' ' . $meet->patient->mname;
+
+        [$meet, $teleconsult] = DB::transaction(function () use ($id, $req, $user, $action, $schedule) {
+            // Same per-physician lock as booking, so accepts, bookings and emergencies serialize
+            User::whereKey($user->id)->lockForUpdate()->first();
+
+            $meet = PendingMeeting::lockForUpdate()->find($id);
+            if (!$meet || (int) $meet->doctor_id !== (int) $user->id) {
+                abort(404, 'Request not found.');
+            }
+            if ($meet->status !== 'Pending') {
+                abort(409, 'This request was already ' . strtolower($meet->status) . '.');
+            }
+
+            if ($action !== 'Accept') {
+                // meet_id is kept, so a re-confirmation that is rejected stays linked to its on-hold teleconsult
+                $meet->update(['status' => 'Declined', 'remarks' => $req->remarks]);
+
+                return [$meet, null];
+            }
+
+            if ($req->filled('date_from') && $req->filled('time')) {
+                $date = $req->date_from;
+                $time = $req->time . ':00';
+                $minutes = (int) ($req->duration ?: 30);
+            } elseif ($meet->sched_date) {
+                $date = Carbon::parse($meet->sched_date)->toDateString();
+                $time = $meet->sched_from;
+                $minutes = (int) Carbon::parse($meet->sched_from)->diffInMinutes(Carbon::parse($meet->sched_to));
+            } else {
+                throw ValidationException::withMessages(['time' => 'Pick a date and time for this teleconsultation.']);
+            }
+
+            $start = Carbon::parse($date . ' ' . $time);
+            $end = $start->copy()->addMinutes($minutes);
+            if ($start->isPast()) {
+                throw ValidationException::withMessages(['time' => 'That time has already passed. Pick a later time.']);
+            }
+            if (!$end->isSameDay($start) && $end->format('H:i') !== '00:00') {
+                throw ValidationException::withMessages(['time' => 'The teleconsultation must end on the same day.']);
+            }
+            if ($end->format('H:i') === '00:00') {
+                $end = $start->copy()->setTime(23, 59);
+            }
+            $endtime = $end->format('H:i:s');
+
+            $conflict = $schedule->conflictFor((int) $meet->doctor_id, $date, $time, $endtime, $meet->id);
+            if ($conflict === 'unavailable') {
+                throw ValidationException::withMessages([
+                    'time' => 'You marked yourself unavailable at that time. Pick a different time or reject the request.',
+                ]);
+            }
+            if ($conflict === 'booked') {
+                throw ValidationException::withMessages([
+                    'time' => 'You already have a teleconsultation or held request at that time.',
+                ]);
+            }
+
+            // A teleconsult put on hold by an emergency: re-confirm the same row, so
+            // its forms and history stay attached. Only if it is still this
+            // physician's consult for this patient; otherwise book a new one.
+            $onHold = $meet->meet_id
+                ? Teleconsult::withoutGlobalScope('notOnHold')
+                    ->where('on_hold', 1)
+                    ->where('doctor_id', $meet->doctor_id)
+                    ->where('patient_id', $meet->patient_id)
+                    ->find($meet->meet_id)
+                : null;
+
+            if ($onHold) {
+                $onHold->update([
+                    'date_meeting' => $date,
+                    'from_time' => $time,
+                    'to_time' => $endtime,
+                    'title' => $meet->title,
+                    'on_hold' => 0,
+                ]);
+                $teleconsult = $onHold;
+            } else {
+                $teleconsult = Teleconsult::create([
+                    'user_id' => $meet->user_id,
+                    'doctor_id' => $meet->doctor_id,
+                    'patient_id' => $meet->patient_id,
+                    'date_meeting' => $date,
+                    'from_time' => $time,
+                    'to_time' => $endtime,
+                    'title' => $meet->title,
+                    'password' => 'doh' . Str::random(5),
+                    'is_started' => 0,
+                ]);
+            }
+
+            $meet->update(['status' => 'Accept', 'meet_id' => $teleconsult->id]);
+
+            return [$meet, $teleconsult];
+        });
+
+        // Notify only after the commit; NotificationService never throws
+        $doctorName = trim('Dr. ' . $user->fname . ' ' . $user->lname);
         if ($action == 'Accept') {
-            $create_data = [
-                'user_id' => $meet->user_id,
-                'doctor_id' => $meet->doctor_id,
-                'patient_id' => $meet->patient_id,
-                'date_meeting' => $date,
-                'from_time' => $time,
-                'to_time' => $endtime,
-                'title' => $meet->title,
-                'password' => 'doh' . Str::random(5),
-                'is_started' => 0,
-            ];
-            $create_meeting = Teleconsult::create($create_data);
-            PusherHelper::trigger('my-channel.' . $meet->user_id, 'my-event.' . $meet->user_id, [
-                'title' => 'New Teleconsultation Accepted',
-                'subtitle' => $userfac,
-                'time' => Carbon::now(),
-                'isSeen' => false,
-            ]);
-        }
-        $meet_id = $action == 'Accept' ? $create_meeting->id : null;
-        $data = [
-            'status' => $action,
-            'meet_id' => $meet_id,
-        ];
-        $meet->update($data);
-        if ($action == 'Accept') {
-            event(new AcDecReq($user, $create_meeting, $action, $userfac));
-            $to_name = $meet->encoded->fname . ' ' . $meet->encoded->mname . ' ' . $meet->encoded->lname;
-            $to_email = $meet->encoded->email;
-            $doctor = 'Dr. ' . $meet->doctor->fname . ' ' . $meet->doctor->mname . ' ' . $meet->doctor->lname;
-            $from_fac = $meet->doctor->facility->facilityname;
-            $em = [
-                'to_name' => $to_name,
-                'patient' => $patient,
-                'doctor' => $doctor,
-                'from_fac' => $from_fac,
-                'date' => $date . ' ' . $time,
-                'complaint' => $meet->title,
-            ];
-            // Mail::send('teleconsult.email.email_accept', $em, function($message) use ($to_name, $to_email) {
-            // $message->to($to_email, $to_name)
-            // ->subject('Schedule for Teleconsultation');
-            // $message->from('aronjbra20@gmail.com','DOH XII TELEMEDICINE');
-            // });
+            app(NotificationService::class)->notify(
+                (int) $meet->user_id,
+                'accepted',
+                'Teleconsultation Accepted',
+                $doctorName . ' · ' . Carbon::parse($teleconsult->date_meeting)->format('M j') . ', ' . Carbon::parse($teleconsult->from_time)->format('g:i A'),
+                '/homes?tab=join',
+                ['request_id' => $meet->id, 'meet_id' => $teleconsult->id],
+            );
         } else {
-            event(new AcDecReq($user, $meet, $action, $userfac));
-            Session::put('delete_action', 'Successfully Declined Teleconsultation.');
+            app(NotificationService::class)->notify(
+                (int) $meet->user_id,
+                'declined',
+                'Teleconsultation Request Declined',
+                $doctorName . ': ' . $meet->remarks,
+                '/homes?tab=requests',
+                ['request_id' => $meet->id],
+            );
         }
+
+        return response()->json([
+            'message' => $action == 'Accept' ? 'Teleconsultation scheduled.' : 'Request declined.',
+            'meet_id' => $teleconsult?->id,
+        ]);
     }
 
     public function getDocOrder(Request $req)
@@ -999,18 +1132,28 @@ class TeleController extends Controller
 
     public function declineTele($id, Request $req)
     {
+        $req->validate(['decline_message' => ['required', 'string', 'max:255']]);
         $meet = PendingMeeting::find($id);
-        $data = [
+        if (!$meet || (int) $meet->doctor_id !== (int) Auth::id()) {
+            return response()->json(['message' => 'Request not found.'], 404);
+        }
+        if ($meet->status !== 'Pending') {
+            return response()->json(['message' => 'This request was already ' . strtolower($meet->status) . '.'], 409);
+        }
+        $meet->update([
             'status' => 'Declined',
             'remarks' => $req->decline_message,
-        ];
-        $meet->update($data);
-        Session::put('delete_action', 'Successfully Declined Teleconsultation.');
+        ]);
+
+        return response()->json(['message' => 'Request declined.']);
     }
 
     public function enterConsult(Request $req)
     {
         $tel = Teleconsult::find($req->consult_id);
+        if (!$tel) {
+            return response()->json(['message' => 'This teleconsultation is not available. It may have been put on hold by the physician.'], 404);
+        }
 
         return response()->json($tel);
     }
@@ -1027,12 +1170,14 @@ class TeleController extends Controller
                 'start_time' => $start_time,
             ];
             if ($tel->user_id != $user->id) {
-                PusherHelper::trigger('my-channel.' . $tel->user_id, 'my-event.' . $tel->user_id, [
-                    'title' => 'Teleconsultation - ' . $tel->title . ' Started!',
-                    'subtitle' => $userfac,
-                    'time' => Carbon::now(),
-                    'isSeen' => false,
-                ]);
+                app(NotificationService::class)->notify(
+                    (int) $tel->user_id,
+                    'started',
+                    'Teleconsultation Started',
+                    $tel->title . ($userfac ? ' · ' . $userfac : '') . '. Join now.',
+                    '/homes?tab=join',
+                    ['meet_id' => $tel->id],
+                );
                 if (!$tel->start_time) {
                     $tel = $tel->update($create_data);
                 }
@@ -1041,6 +1186,8 @@ class TeleController extends Controller
 
             return response()->json($tel);
         }
+
+        return response()->json(['message' => 'This teleconsultation is not available. It may have been put on hold by the physician.'], 404);
     }
 
     // public function stopConsult(Request $request)
@@ -1102,12 +1249,14 @@ class TeleController extends Controller
         $endedBy = optional($request->user())->id;
         foreach (array_unique([$tel->user_id, $tel->doctor_id]) as $notifyId) {
             if ($notifyId && $notifyId !== $endedBy) {
-                PusherHelper::trigger('my-channel.' . $notifyId, 'my-event.' . $notifyId, [
-                    'title' => 'Teleconsultation - ' . $tel->title . ' Finished',
-                    'subtitle' => 'The consultation has ended.',
-                    'time' => Carbon::now()->toDateTimeString(),
-                    'isSeen' => false,
-                ]);
+                app(NotificationService::class)->notify(
+                    (int) $notifyId,
+                    'finished',
+                    'Teleconsultation Finished',
+                    $tel->title . ' has ended.',
+                    '/homes',
+                    ['meet_id' => $tel->id],
+                );
             }
         }
 

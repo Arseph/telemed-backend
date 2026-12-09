@@ -16,6 +16,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'lan.only' => \App\Http\Middleware\RestrictToNetwork::class,
             'account.manager' => \App\Http\Middleware\EnsureAccountManager::class,
+            'doctor' => \App\Http\Middleware\EnsureDoctor::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {

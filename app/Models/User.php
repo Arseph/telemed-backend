@@ -71,4 +71,21 @@ class User extends Authenticatable implements Auditable
     public function doccat() {
         return $this->hasOne(DocCategory::class, 'id', 'doc_cat_id');
     }
+
+    /** Only active accounts may sign in or use their tokens. */
+    public function isActive(): bool
+    {
+        return $this->status === 'active';
+    }
+
+    protected static function booted(): void
+    {
+        // Deactivating an account (deactivate button, edit form, anything else that
+        // saves the status) signs it out everywhere.
+        static::saved(function (User $user) {
+            if ($user->wasChanged('status') && !$user->isActive()) {
+                $user->tokens()->delete();
+            }
+        });
+    }
 }

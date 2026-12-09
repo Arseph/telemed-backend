@@ -46,7 +46,12 @@ return [
     |
     */
 
-    'expiration' => null,
+    // Longest a token can live (minutes): the "Remember me" sign-in. Default 30 days.
+    'expiration' => (int) env('SANCTUM_EXPIRATION', 60 * 24 * 30),
+
+    // A normal sign-in (without "Remember me") expires after this many hours.
+    // Read by AuthController::login. Default 12.
+    'session_hours' => (int) env('AUTH_TOKEN_HOURS', 12),
 
     /*
     |--------------------------------------------------------------------------

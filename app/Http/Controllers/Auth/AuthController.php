@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Auth;
 use App\Models\User;
+use App\Support\LoginThrottle;
 use Rats\Zkteco\Lib\ZKTeco;
 class AuthController extends Controller
 {
@@ -15,23 +16,47 @@ class AuthController extends Controller
         'password' => 'required|string'
         ]);
 
+        // Failed attempts are limited per account and per IP (see LoginThrottle).
+        $throttle = LoginThrottle::login();
+        if ($wait = $throttle->lockedFor($request, $request->username)) {
+            return response()->json(['message' => $throttle->message($wait)], 429)
+                ->header('Retry-After', (string) $wait);
+        }
+
+        // Validate only: the API is token-based, so no session login is needed.
         $credentials = request(['username','password']);
-        if(!Auth::attempt($credentials))
+        if(!Auth::validate($credentials))
         {
+            $throttle->failed($request, $request->username);
             return response()->json([
                 'message' => 'Unauthorized'
             ],401);
         }
+        $throttle->succeeded($request->username);
 
-        $user = $request->user();
-        $name = '';
-        if($user) {
-            $name = $user->fname.' '.$user->lname;
+        /** @var User $user */
+        $user = Auth::getLastAttempted();
+
+        // Deactivated accounts may not sign in. Their existing tokens are refused on
+        // every request too (AppServiceProvider).
+        if (!$user->isActive()) {
+            return response()->json([
+                'message' => 'This account has been deactivated. Please contact your administrator.',
+                'deactivated' => true,
+            ], 403);
         }
+
+        $name = $user->fname.' '.$user->lname;
         // if ($user->tokens()->exists()) {
         //     return response()->json(['has_token' => true], 401);
         // }
-        $tokenResult = $user->createToken('Personal Access Token');
+
+        // Tokens expire: a normal sign-in lasts sanctum.session_hours (default 12);
+        // with "Remember me" it lasts up to sanctum.expiration (default 30 days).
+        $expiresAt = $request->boolean('remember')
+            ? null
+            : now()->addHours((int) config('sanctum.session_hours', 12));
+        $tokenResult = $user->createToken('Personal Access Token', ['*'], $expiresAt);
         $token = $tokenResult->plainTextToken;
 
         return response()->json([
@@ -47,14 +72,11 @@ class AuthController extends Controller
     public function dbmslogin(Request $request) {
         return $this->login($request);
     }
+    // Behind auth:sanctum: revokes the token this request was made with.
     public function logout(Request $request) {
-        $user = Auth::user();
-        if ($user) {
-            $user->currentAccessToken()->delete();
-            return response()->json(['message' => 'Logged out successfully']);
-        }
+        $request->user()->currentAccessToken()->delete();
 
-        return response()->json(['error' => 'Not authenticated'], 401);
+        return response()->json(['message' => 'Logged out successfully']);
     }
 
     // public function users(Request $request)
@@ -86,11 +108,9 @@ class AuthController extends Controller
 
     //     return response()->json($users);
     // }
+    // Behind auth:sanctum, which already answers 401 for a missing, expired, revoked
+    // or deactivated token.
     public function validateToken() {
-        if (Auth::check()) {
-            return response()->json(['valid' => true]);
-        }
-    
-        return response()->json(['valid' => false], 401);
+        return response()->json(['valid' => true]);
     }
 }

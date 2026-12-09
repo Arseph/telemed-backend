@@ -36,9 +36,13 @@ Route::group(['prefix' => 'auth'], function () {
     Route::post('password/email', [PwResetCtrl::class, 'sendResetLink']);
     Route::post('password/reset', [PwResetCtrl::class, 'resetPassword']);
     Route::post('login', [AuthController::class, 'login']);
-    // Route::group(['middleware' => 'auth:sanctum'], function () {
+    // Logout and validate-token need the token itself: outside auth:sanctum they could
+    // never see it, so logout did not revoke anything.
+    Route::group(['middleware' => 'auth:sanctum'], function () {
         Route::get('logout', [AuthController::class, 'logout']);
         Route::get('validate-token', [AuthController::class, 'validateToken']);
+    });
+    // Route::group(['middleware' => 'auth:sanctum'], function () {
         // Manage Users — office network + account managers only
         Route::group(['middleware' => ['lan.only', 'auth:sanctum', 'account.manager']], function () {
             Route::get('users', [UserController::class, 'users']);

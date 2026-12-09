@@ -213,6 +213,9 @@ class UserController extends Controller
 
         $user->password = Hash::make($request->password);
         $user->save();
+        // An admin reset usually means the old password was lost or known to someone
+        // else: end every existing sign-in.
+        $user->tokens()->delete();
 
         return response()->json([
             'message' => 'Password reset successfully',

@@ -19,3 +19,7 @@ Illuminate\Support\Facades\Schedule::command('teleconsult:remind')->everyMinute(
 Illuminate\Support\Facades\Schedule::command('model:prune', [
     '--model' => [App\Models\UserNotification::class, App\Models\DeviceToken::class],
 ])->dailyAt('02:00')->withoutOverlapping();
+
+// Expired and long-dead sign-in tokens (they stop working when they expire; this just
+// keeps personal_access_tokens small).
+Illuminate\Support\Facades\Schedule::command('sanctum:prune-expired', ['--hours' => 24])->dailyAt('02:15')->withoutOverlapping();

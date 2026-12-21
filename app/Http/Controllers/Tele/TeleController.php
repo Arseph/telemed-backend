@@ -930,11 +930,13 @@ class TeleController extends Controller
                 abort(404, 'Request not found.');
             }
             if ($meet->status !== 'Pending') {
-                $closedBecause = in_array($meet->remarks, [RequestOutcomeService::EXPIRED_REMARK, RequestOutcomeService::PASSED_REMARK], true)
+                $closedBecause = $meet->remarks === RequestOutcomeService::RECONFIRM_EXPIRED_REMARK
+                    ? 'No new time was chosen within ' . RequestOutcomeService::RECONFIRM_HOURS . ' hours, so this re-confirmation was closed. The requester has been asked to request another time.'
+                    : (in_array($meet->remarks, [RequestOutcomeService::EXPIRED_REMARK, RequestOutcomeService::PASSED_REMARK], true)
                     ? 'This request expired without a reply and was closed. The requester has been asked to choose another time.'
                     : ($meet->remarks === RequestOutcomeService::LOST_REMARK
                         ? 'You already accepted another request for this time, so this one was closed.'
-                        : 'This request was already ' . strtolower($meet->status) . '.');
+                        : 'This request was already ' . strtolower($meet->status) . '.'));
                 abort(409, $closedBecause);
             }
 

@@ -3,25 +3,37 @@
 namespace App\Services;
 
 use App\Models\PendingMeeting;
+use App\Models\Teleconsult;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Closes Pending teleconsultation requests that can no longer be accepted:
  *
  * - Lost: the physician accepted another request at an overlapping time.
  * - Expired: no answer within REPLY_HOURS, or the requested time has passed.
+ * - Re-confirmation expired: an accepted teleconsult put back on hold (day off,
+ *   "Can't start") that the physician did not give a new time within
+ *   RECONFIRM_HOURS. Its on-hold teleconsult is cancelled too.
  *
- * Both are set to Declined with a remark the requester sees under My Requests,
+ * All are set to Declined with a remark the requester sees under My Requests,
  * and the requester is notified so they can request another time.
- * Re-confirmations (Pending rows with meet_id, put back by the physician's
- * emergency) are left alone: only the physician closes those.
  */
 class RequestOutcomeService
 {
     /** Unanswered requests are declined after this long (counted from the last edit). */
     public const REPLY_HOURS = 2;
+
+    /**
+     * Re-confirmations get longer (counted from being put on hold): they follow
+     * the physician's emergency or day off, and the original time is usually
+     * already past, so "the time passed" does not close them.
+     */
+    public const RECONFIRM_HOURS = 24;
+
+    public const RECONFIRM_EXPIRED_REMARK = 'The physician did not choose a new time within ' . self::RECONFIRM_HOURS . ' hours. Please request another time.';
 
     /** Requests that expired longer ago than this are closed without a notification. */
     private const NOTIFY_WITHIN_HOURS = 24;
@@ -146,6 +158,76 @@ class RequestOutcomeService
                 ]))) . '. The requester was asked to choose another time.',
                 '/homes?tab=pending',
                 ['request_id' => $p->id],
+            );
+        }
+
+        return $closed + $this->expireReconfirmations($doctorId, $requesterId);
+    }
+
+    /**
+     * Close re-confirmations (an accepted teleconsult put back on hold by the
+     * physician's day off or "Can't start") that the physician has not answered
+     * within RECONFIRM_HOURS of putting it on hold: the request is declined,
+     * the on-hold teleconsult cancelled, and both sides told. Each row is
+     * claimed with a status check, so a re-confirmation accepted at the same
+     * moment is never closed.
+     */
+    public function expireReconfirmations(?int $doctorId = null, ?int $requesterId = null): int
+    {
+        $now = Carbon::now();
+
+        // updated_at is when it was put on hold (nothing else edits it while it waits)
+        $candidates = PendingMeeting::with(['doctor:id,fname,lname', 'encoded:id,facility_id', 'encoded.facility:id,facilityname'])
+            ->where('status', 'Pending')
+            ->whereNotNull('meet_id')
+            ->where('updated_at', '<=', $now->copy()->subHours(self::RECONFIRM_HOURS))
+            ->when($doctorId, fn ($q, $v) => $q->where('doctor_id', $v))
+            ->when($requesterId, fn ($q, $v) => $q->where('user_id', $v))
+            ->get();
+
+        $closed = 0;
+        foreach ($candidates as $p) {
+            $changed = DB::transaction(function () use ($p, $now) {
+                $changed = PendingMeeting::whereKey($p->id)
+                    ->where('status', 'Pending')
+                    ->whereNotNull('meet_id')
+                    ->update(['status' => 'Declined', 'remarks' => self::RECONFIRM_EXPIRED_REMARK]);
+                if ($changed) {
+                    // notCancelled still applies: a consult already withdrawn stays as it is
+                    Teleconsult::withoutGlobalScope('notOnHold')
+                        ->whereKey($p->meet_id)
+                        ->where('on_hold', 1)
+                        ->update(['cancelled_at' => $now, 'cancelled_by' => null, 'cancel_reason' => self::RECONFIRM_EXPIRED_REMARK]);
+                }
+
+                return $changed;
+            });
+            if (!$changed) {
+                continue;
+            }
+            $closed++;
+
+            // Expired long ago (e.g. the first run on old data): close quietly
+            if (Carbon::parse($p->updated_at)->lt($now->copy()->subHours(self::RECONFIRM_HOURS + self::NOTIFY_WITHIN_HOURS))) {
+                continue;
+            }
+
+            $doctorName = $p->doctor ? trim('Dr. ' . $p->doctor->fname . ' ' . $p->doctor->lname) : 'The physician';
+            $this->notifier->notify(
+                (int) $p->user_id,
+                'declined',
+                'Re-confirmation expired',
+                $doctorName . ' did not choose a new time for ' . $p->title . ' within ' . self::RECONFIRM_HOURS . ' hours. Please request another time.',
+                '/homes?tab=requests',
+                ['request_id' => $p->id, 'meet_id' => $p->meet_id],
+            );
+            $this->notifier->notify(
+                (int) $p->doctor_id,
+                'expired',
+                'Re-confirmation closed: no reply in ' . self::RECONFIRM_HOURS . ' hours',
+                trim(implode(' · ', array_filter([$p->encoded?->facility?->facilityname, $p->title]))) . '. The requester was asked to request another time.',
+                '/homes?tab=pending',
+                ['request_id' => $p->id, 'meet_id' => $p->meet_id],
             );
         }
 

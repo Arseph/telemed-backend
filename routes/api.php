@@ -28,6 +28,7 @@ use App\Http\Controllers\Tele\TeleController;
 use App\Http\Controllers\Tele\DashboardController;
 use App\Http\Controllers\Tele\ScheduleController;
 use App\Http\Controllers\Notification\UserNotificationController;
+use App\Http\Controllers\Feedback\FeedbackController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
@@ -124,6 +125,13 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
     Route::post('notifications/read', [UserNotificationController::class, 'markRead']);
     Route::post('notifications/read-all', [UserNotificationController::class, 'markAllRead']);
     Route::delete('notifications/{id}', [UserNotificationController::class, 'destroy'])->whereNumber('id');
+
+    // App feedback: everyone sends and sees their own; superadmin/admin review all
+    Route::get('feedback', [FeedbackController::class, 'index']);
+    Route::get('feedback/summary', [FeedbackController::class, 'summary']);
+    Route::post('feedback', [FeedbackController::class, 'store'])->middleware('throttle:10,1');
+    Route::patch('feedback/{id}', [FeedbackController::class, 'update'])->whereNumber('id');
+    Route::delete('feedback/{id}', [FeedbackController::class, 'destroy'])->whereNumber('id');
 
     // Admin Module
     Route::get('admin/support', [AdminHomeController::class, 'index']);

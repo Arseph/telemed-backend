@@ -62,6 +62,8 @@ class TeleController extends Controller
         $consults->closeMissed(null, $user->id);
         $consults->nudgeLate($user->id);
         $consults->nudgeLate(null, $user->id);
+        $consults->closeAbandoned($user->id);
+        $consults->closeAbandoned(null, $user->id);
         $keyword = $request->view_all ? '' : $request->date_range;
         // Today's list keeps cancelled consults (shown as Cancelled, with the reason)
         $data = Teleconsult::withoutGlobalScope('notCancelled')->select('teleconsults.*', 'teleconsults.id as meetID', 'teleconsults.user_id as Creator', 'teleconsults.doctor_id as RequestTo', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname', 'pat.pat_birthDate as dob', 'pat.sex_code as sex', 'pat.civil_stat_code as civil_status', 'pat.id as PatID')->leftJoin('tbl_master_patient as pat', 'teleconsults.patient_id', '=', 'pat.id');
@@ -1357,6 +1359,8 @@ class TeleController extends Controller
         $tel->update([
             'is_finished' => 1,
             'finish_time' => now(),
+            // Ended by a person after all (it may have been closed automatically first)
+            'auto_closed_at' => null,
         ]);
 
         // Tell the other participant, so their teleconsultation list shows this as

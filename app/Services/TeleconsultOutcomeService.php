@@ -24,6 +24,9 @@ use Illuminate\Support\Facades\DB;
  *   with a reason. The physician may instead move it back to their Pending
  *   queue (on hold) to pick another time, as a day off does.
  *
+ * - Abandoned: started but never ended (browser closed without End), it is
+ *   finished BUSY_WINDOW_HOURS after it started (closeAbandoned).
+ *
  * Every change is a conditional update on a not-started row, so a start, a
  * cancel and the scheduler can race without both winning.
  */
@@ -305,6 +308,67 @@ class TeleconsultOutcomeService
         }
 
         return $closed;
+    }
+
+    /**
+     * Finish calls that were started but never ended (browser closed without
+     * End): BUSY_WINDOW_HOURS after they started (the same point from which
+     * they stop counting as "physician busy"), and not before an hour past
+     * their scheduled end. Forms become read-only, as after End. finish_time
+     * stays null (the real end is unknown), so these never push back another
+     * consult's missed deadline. Only calls started in the last
+     * CLOSE_WITHIN_HOURS; older ones are history and left as they are.
+     */
+    public function closeAbandoned(?int $doctorId = null, ?int $requesterId = null): int
+    {
+        $now = Carbon::now();
+
+        $stale = Teleconsult::with(self::RELATIONS)
+            ->whereRaw('COALESCE(is_started, 0) = 1')
+            ->whereRaw('COALESCE(is_finished, 0) = 0')
+            ->where('start_time', '<=', $now->copy()->subHours(self::BUSY_WINDOW_HOURS))
+            ->where('start_time', '>', $now->copy()->subHours(self::CLOSE_WITHIN_HOURS))
+            ->when($doctorId, fn ($q) => $q->where('doctor_id', $doctorId))
+            ->when($requesterId, fn ($q) => $q->where('user_id', $requesterId))
+            ->get();
+
+        $closed = 0;
+        foreach ($stale as $tc) {
+            $end = $this->endsAt($tc);
+            if ($end && $end->copy()->addHour()->gt($now)) {
+                continue;
+            }
+
+            // Conditional: an End pressed at the same moment wins
+            $claimed = Teleconsult::whereKey($tc->id)->whereRaw('COALESCE(is_finished, 0) = 0')
+                ->update(['is_finished' => 1, 'auto_closed_at' => $now]);
+            if (!$claimed) {
+                continue;
+            }
+            $closed++;
+
+            $started = Carbon::parse($tc->start_time);
+            if ($started->lt($now->copy()->subHours(self::NOTIFY_WITHIN_HOURS))) {
+                continue;
+            }
+            $body = $tc->title . ' was started at ' . $started->format('M j, g:i A') . ' but never ended, so it was closed. Its forms are now read-only.';
+            foreach (array_unique([(int) $tc->doctor_id, (int) $tc->user_id]) as $userId) {
+                $this->notifier->notify($userId, 'finished', 'Teleconsultation closed automatically', $body, '/homes', ['meet_id' => $tc->id]);
+            }
+        }
+
+        return $closed;
+    }
+
+    /** The scheduled end; past midnight when to_time is earlier than from_time. */
+    private function endsAt(Teleconsult $tc): ?Carbon
+    {
+        if (!$tc->to_time || !$tc->from_time) {
+            return null;
+        }
+        $end = Carbon::parse(Carbon::parse($tc->date_meeting)->toDateString() . ' ' . $tc->to_time);
+
+        return $end->lt($tc->startsAt()) ? $end->addDay() : $end;
     }
 
     /** Accepted (not on hold, not cancelled: global scopes), not started, not finished. */

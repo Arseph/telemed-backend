@@ -42,6 +42,7 @@ use App\Models\PlanManagement;
 use App\Models\PatientV2;
 use App\Services\NotificationService;
 use App\Services\PhysicianScheduleService;
+use App\Services\RequestOutcomeService;
 use Illuminate\Validation\ValidationException;
 
 class TeleController extends Controller
@@ -49,6 +50,11 @@ class TeleController extends Controller
     public function index(Request $request)
     {
         $user = Auth::user();
+        // Close unanswered requests this user sent or received before listing them
+        // (the scheduler does it every minute too, when it runs)
+        $outcomes = app(RequestOutcomeService::class);
+        $outcomes->expireStale($user->id);
+        $outcomes->expireStale(null, $user->id);
         $keyword = $request->view_all ? '' : $request->date_range;
         $data = Teleconsult::select('teleconsults.*', 'teleconsults.id as meetID', 'teleconsults.user_id as Creator', 'teleconsults.doctor_id as RequestTo', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname', 'pat.pat_birthDate as dob', 'pat.sex_code as sex', 'pat.civil_stat_code as civil_status', 'pat.id as PatID')->leftJoin('tbl_master_patient as pat', 'teleconsults.patient_id', '=', 'pat.id');
         if ($keyword) {
@@ -168,8 +174,10 @@ class TeleController extends Controller
 
     /**
      * Create (or edit, with meeting_id) a teleconsultation request. The requester
-     * must pick a free slot from the physician's availability; the slot is held
-     * while the request is Pending.
+     * must pick a free slot from the physician's availability. The slot is not
+     * held: other facilities may request the same time, and whichever request the
+     * physician accepts gets it (the others are declined and their requesters
+     * notified). Unanswered requests expire after RequestOutcomeService::REPLY_HOURS.
      */
     public function schedTeleStore(Request $req, PhysicianScheduleService $schedule)
     {
@@ -214,6 +222,22 @@ class TeleController extends Controller
                 ]);
             }
 
+            // One open request per requester for the same physician and time
+            $duplicate = PendingMeeting::where('user_id', $user->id)
+                ->where('doctor_id', $validated['doctor_id'])
+                ->where('status', 'Pending')
+                ->whereNull('meet_id')
+                ->whereDate('sched_date', $validated['sched_date'])
+                ->where('sched_from', '<', $slot['to'])
+                ->where('sched_to', '>', $slot['from'])
+                ->when($existing, fn ($q) => $q->whereKeyNot($existing->id))
+                ->exists();
+            if ($duplicate) {
+                throw ValidationException::withMessages([
+                    'sched_from' => 'You already have a pending request with this physician at that time.',
+                ]);
+            }
+
             $data = [
                 'user_id' => $user->id,
                 'doctor_id' => $validated['doctor_id'],
@@ -237,12 +261,23 @@ class TeleController extends Controller
             return PendingMeeting::create($data);
         });
 
+        // Other facilities waiting on the same time: the physician picks one of them
+        $competing = PendingMeeting::where('doctor_id', $meet->doctor_id)
+            ->where('status', 'Pending')
+            ->whereNull('meet_id')
+            ->whereKeyNot($meet->id)
+            ->whereDate('sched_date', $meet->sched_date)
+            ->where('sched_from', '<', $meet->sched_to)
+            ->where('sched_to', '>', $meet->sched_from)
+            ->count();
+
         // Notify AFTER successful save
         app(NotificationService::class)->notify(
             (int) $meet->doctor_id,
             'request',
             'New Teleconsultation Request',
-            trim(optional($user->facility)->facilityname . ' · ' . Carbon::parse($meet->sched_date)->format('M j') . ', ' . Carbon::parse($meet->sched_from)->format('g:i A'), ' ·'),
+            trim(optional($user->facility)->facilityname . ' · ' . Carbon::parse($meet->sched_date)->format('M j') . ', ' . Carbon::parse($meet->sched_from)->format('g:i A'), ' ·')
+                . ($competing ? ' · ' . $competing . ' other ' . ($competing === 1 ? 'request' : 'requests') . ' for this time' : ''),
             '/homes?tab=pending&request=' . $meet->id, // opens its Set Schedule dialog
             ['request_id' => $meet->id],
         );
@@ -842,7 +877,8 @@ class TeleController extends Controller
      * Accept (schedule) or decline a Pending request addressed to me.
      * On accept the requested slot is used unless the physician sends another
      * date/time; either way it must not clash with the physician's other
-     * teleconsults, held requests or unavailability. A reason is required to
+     * teleconsults or unavailability (other requests never block; accepting
+     * declines the ones at an overlapping time). A reason is required to
      * decline. The status check, the booking and the status change happen in one
      * locked transaction; notifications go out only after it commits.
      */
@@ -862,8 +898,11 @@ class TeleController extends Controller
         ]);
 
         $action = $req->action;
+        $outcomes = app(RequestOutcomeService::class);
+        // An unanswered request past its reply window can no longer be accepted
+        $outcomes->expireStale($user->id);
 
-        [$meet, $teleconsult] = DB::transaction(function () use ($id, $req, $user, $action, $schedule) {
+        [$meet, $teleconsult, $lost] = DB::transaction(function () use ($id, $req, $user, $action, $schedule, $outcomes) {
             // Same per-physician lock as booking, so accepts, bookings and emergencies serialize
             User::whereKey($user->id)->lockForUpdate()->first();
 
@@ -872,14 +911,19 @@ class TeleController extends Controller
                 abort(404, 'Request not found.');
             }
             if ($meet->status !== 'Pending') {
-                abort(409, 'This request was already ' . strtolower($meet->status) . '.');
+                $closedBecause = in_array($meet->remarks, [RequestOutcomeService::EXPIRED_REMARK, RequestOutcomeService::PASSED_REMARK], true)
+                    ? 'This request expired without a reply and was closed. The requester has been asked to choose another time.'
+                    : ($meet->remarks === RequestOutcomeService::LOST_REMARK
+                        ? 'You already accepted another request for this time, so this one was closed.'
+                        : 'This request was already ' . strtolower($meet->status) . '.');
+                abort(409, $closedBecause);
             }
 
             if ($action !== 'Accept') {
                 // meet_id is kept, so a re-confirmation that is rejected stays linked to its on-hold teleconsult
                 $meet->update(['status' => 'Declined', 'remarks' => $req->remarks]);
 
-                return [$meet, null];
+                return [$meet, null, collect()];
             }
 
             if ($req->filled('date_from') && $req->filled('time')) {
@@ -915,7 +959,7 @@ class TeleController extends Controller
             }
             if ($conflict === 'booked') {
                 throw ValidationException::withMessages([
-                    'time' => 'You already have a teleconsultation or held request at that time.',
+                    'time' => 'You already have a teleconsultation at that time.',
                 ]);
             }
 
@@ -955,7 +999,10 @@ class TeleController extends Controller
 
             $meet->update(['status' => 'Accept', 'meet_id' => $teleconsult->id]);
 
-            return [$meet, $teleconsult];
+            // The time is taken now: other requests for it are closed
+            $lost = $outcomes->declineOverlapping($meet, $date, $time, $endtime);
+
+            return [$meet, $teleconsult, $lost];
         });
 
         // Notify only after the commit; NotificationService never throws
@@ -969,6 +1016,7 @@ class TeleController extends Controller
                 '/homes?tab=join',
                 ['request_id' => $meet->id, 'meet_id' => $teleconsult->id],
             );
+            $outcomes->notifyLost($lost, $user);
         } else {
             app(NotificationService::class)->notify(
                 (int) $meet->user_id,
@@ -983,6 +1031,8 @@ class TeleController extends Controller
         return response()->json([
             'message' => $action == 'Accept' ? 'Teleconsultation scheduled.' : 'Request declined.',
             'meet_id' => $teleconsult?->id,
+            // Other requests for the same time that were declined because of this accept
+            'declined_others' => $lost->count(),
         ]);
     }
 

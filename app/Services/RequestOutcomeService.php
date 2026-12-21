@@ -1,0 +1,159 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\PendingMeeting;
+use App\Models\User;
+use Carbon\Carbon;
+use Illuminate\Support\Collection;
+
+/**
+ * Closes Pending teleconsultation requests that can no longer be accepted:
+ *
+ * - Lost: the physician accepted another request at an overlapping time.
+ * - Expired: no answer within REPLY_HOURS, or the requested time has passed.
+ *
+ * Both are set to Declined with a remark the requester sees under My Requests,
+ * and the requester is notified so they can request another time.
+ * Re-confirmations (Pending rows with meet_id, put back by the physician's
+ * emergency) are left alone: only the physician closes those.
+ */
+class RequestOutcomeService
+{
+    /** Unanswered requests are declined after this long (counted from the last edit). */
+    public const REPLY_HOURS = 2;
+
+    /** Requests that expired longer ago than this are closed without a notification. */
+    private const NOTIFY_WITHIN_HOURS = 24;
+
+    public const LOST_REMARK = 'The physician accepted another request for this time. Please request another time.';
+
+    public const EXPIRED_REMARK = 'No reply from the physician within ' . self::REPLY_HOURS . ' hours. Please request another time.';
+
+    public const PASSED_REMARK = 'The requested time passed without a reply. Please request another time.';
+
+    public function __construct(private NotificationService $notifier) {}
+
+    /**
+     * Inside the accept transaction (the physician row is already locked):
+     * decline this physician's other Pending requests overlapping the accepted
+     * time. Returns them so the caller can notify after the commit.
+     */
+    public function declineOverlapping(PendingMeeting $accepted, string $date, string $from, string $to): Collection
+    {
+        $from = substr($from, 0, 5);
+        $to = substr($to, 0, 5);
+
+        $lost = PendingMeeting::where('doctor_id', $accepted->doctor_id)
+            ->where('status', 'Pending')
+            ->whereNull('meet_id')
+            ->whereKeyNot($accepted->id)
+            ->whereDate('sched_date', $date)
+            ->lockForUpdate()
+            ->get()
+            ->filter(fn ($p) => $p->sched_from && $p->sched_to
+                && substr($p->sched_from, 0, 5) < $to && $from < substr($p->sched_to, 0, 5))
+            ->values();
+
+        foreach ($lost as $p) {
+            $p->update(['status' => 'Declined', 'remarks' => self::LOST_REMARK]);
+        }
+
+        return $lost;
+    }
+
+    /** After the commit: tell each requester their time went to another request. */
+    public function notifyLost(Collection $lost, User $doctor): void
+    {
+        $doctorName = trim('Dr. ' . $doctor->fname . ' ' . $doctor->lname);
+        foreach ($lost as $p) {
+            $this->notifier->notify(
+                (int) $p->user_id,
+                'declined',
+                'Requested time is no longer available',
+                $doctorName . ' accepted another request for ' . $this->when($p) . '. Please choose another time.',
+                '/homes?tab=requests',
+                ['request_id' => $p->id],
+            );
+        }
+    }
+
+    /**
+     * Decline unanswered requests (older than REPLY_HOURS, or whose time has
+     * passed). Optionally only those of one physician or one requester.
+     * Safe to run concurrently with accepts: each row is claimed with a
+     * status check, so an accepted request is never declined.
+     */
+    public function expireStale(?int $doctorId = null, ?int $requesterId = null): int
+    {
+        $now = Carbon::now();
+        $cutoff = $now->copy()->subHours(self::REPLY_HOURS);
+
+        $candidates = PendingMeeting::with(['doctor:id,fname,lname', 'encoded:id,facility_id', 'encoded.facility:id,facilityname'])
+            ->where('status', 'Pending')
+            ->whereNull('meet_id')
+            ->when($doctorId, fn ($q, $v) => $q->where('doctor_id', $v))
+            ->when($requesterId, fn ($q, $v) => $q->where('user_id', $v))
+            ->where(function ($q) use ($cutoff, $now) {
+                $q->where('updated_at', '<=', $cutoff)
+                    ->orWhereDate('sched_date', '<', $now->toDateString())
+                    ->orWhere(fn ($q) => $q->whereDate('sched_date', $now->toDateString())
+                        ->where('sched_from', '<=', $now->format('H:i:s')));
+            })
+            ->get();
+
+        $closed = 0;
+        foreach ($candidates as $p) {
+            $passed = $p->sched_date
+                && Carbon::parse(Carbon::parse($p->sched_date)->toDateString() . ' ' . $p->sched_from)->lte($now);
+            $remark = $passed ? self::PASSED_REMARK : self::EXPIRED_REMARK;
+
+            // Claim it: does nothing if the physician answered in the meantime
+            $changed = PendingMeeting::whereKey($p->id)
+                ->where('status', 'Pending')
+                ->whereNull('meet_id')
+                ->update(['status' => 'Declined', 'remarks' => $remark]);
+            if (!$changed) {
+                continue;
+            }
+            $closed++;
+
+            // Long-forgotten requests (e.g. the first run on old data) close quietly
+            if (Carbon::parse($p->updated_at)->lt($now->copy()->subHours(self::NOTIFY_WITHIN_HOURS))) {
+                continue;
+            }
+
+            $doctorName = $p->doctor ? trim('Dr. ' . $p->doctor->fname . ' ' . $p->doctor->lname) : 'The physician';
+            $this->notifier->notify(
+                (int) $p->user_id,
+                'declined',
+                $passed ? 'Requested time has passed' : 'Teleconsultation request expired',
+                $doctorName . ' did not reply' . ($p->sched_date ? ' for ' . $this->when($p) : '') . '. Please choose another time.',
+                '/homes?tab=requests',
+                ['request_id' => $p->id],
+            );
+
+            // The physician too, so a request doesn't just vanish from their Pending list
+            $requester = $p->encoded?->facility?->facilityname;
+            $this->notifier->notify(
+                (int) $p->doctor_id,
+                'expired',
+                $passed ? 'Request closed: requested time passed' : 'Request closed: no reply in ' . self::REPLY_HOURS . ' hours',
+                trim(implode(' · ', array_filter([
+                    $requester,
+                    $p->sched_date ? $this->when($p) : null,
+                    $p->title,
+                ]))) . '. The requester was asked to choose another time.',
+                '/homes?tab=pending',
+                ['request_id' => $p->id],
+            );
+        }
+
+        return $closed;
+    }
+
+    private function when(PendingMeeting $p): string
+    {
+        return Carbon::parse($p->sched_date)->format('M j') . ', ' . Carbon::parse($p->sched_from)->format('g:i A');
+    }
+}

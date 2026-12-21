@@ -22,6 +22,24 @@ class Teleconsult extends Model implements Auditable
         static::addGlobalScope('notOnHold', function ($query) {
             $query->where('teleconsults.on_hold', 0);
         });
+
+        // Cancelled before it started (by a participant, or missed): it frees the
+        // slot and can no longer be started or joined. Home's today list shows it
+        // anyway (withoutGlobalScope('notCancelled')) so both sides see why.
+        static::addGlobalScope('notCancelled', function ($query) {
+            $query->whereNull('teleconsults.cancelled_at');
+        });
+    }
+
+    public function isCancelled(): bool
+    {
+        return $this->cancelled_at !== null;
+    }
+
+    /** The scheduled start as a date-time (from_time on date_meeting). */
+    public function startsAt(): \Carbon\Carbon
+    {
+        return \Carbon\Carbon::parse(\Carbon\Carbon::parse($this->date_meeting)->toDateString() . ' ' . $this->from_time);
     }
 
     // public function patient() {

@@ -300,6 +300,8 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
     //NEW
     Route::get('/enter-consult', [TeleController::class, 'enterConsult']);
     Route::get('/start-consult', [TeleController::class, 'startConsult']);
+    // "Can't start" (physician) / Cancel (requester), before the consult starts
+    Route::post('/teleconsultation/{id}/cancel', [TeleController::class, 'cancelConsult'])->whereNumber('id');
     Route::post('/stop-consult', [TeleController::class, 'stopConsult']);
 
 });

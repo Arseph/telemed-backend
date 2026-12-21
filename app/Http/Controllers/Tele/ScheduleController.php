@@ -10,6 +10,7 @@ use App\Models\Teleconsult;
 use App\Models\User;
 use App\Services\NotificationService;
 use App\Services\PhysicianScheduleService;
+use App\Services\TeleconsultOutcomeService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -132,38 +133,11 @@ class ScheduleController extends Controller
 
             // Accepted, not yet started: back to the physician's Pending queue
             $held = collect();
+            $remarks = 'Physician unavailable' . (!empty($data['reason']) ? ': ' . $data['reason'] : '');
             foreach ($affected['accepted'] as $tc) {
                 // Only if it still hasn't started
-                $changed = Teleconsult::whereKey($tc->id)
-                    ->whereRaw('COALESCE(is_started, 0) = 0')
-                    ->whereRaw('COALESCE(is_finished, 0) = 0')
-                    ->update(['on_hold' => 1]);
-                if (!$changed) {
-                    continue;
-                }
-                $held->push($tc);
-
-                $fields = [
-                    'status' => 'Pending',
-                    'sched_date' => Carbon::parse($tc->date_meeting)->toDateString(),
-                    'sched_from' => substr($tc->from_time, 0, 5),
-                    'sched_to' => substr($tc->to_time, 0, 5),
-                    'remarks' => 'Physician unavailable' . (!empty($data['reason']) ? ': ' . $data['reason'] : ''),
-                ];
-                $pending = PendingMeeting::where('meet_id', $tc->id)->where('status', 'Accept')->first();
-                if ($pending) {
-                    $pending->update($fields);
-                } else {
-                    // Teleconsults created before requests were tracked have no request row
-                    PendingMeeting::create($fields + [
-                        'user_id' => $tc->user_id,
-                        'doctor_id' => $tc->doctor_id,
-                        'facility_id' => $target->facility_id,
-                        'tele_cate_id' => $target->doc_cat_id,
-                        'patient_id' => $tc->patient_id,
-                        'title' => $tc->title,
-                        'meet_id' => $tc->id,
-                    ]);
+                if (app(TeleconsultOutcomeService::class)->putOnHold($tc, $target, $remarks)) {
+                    $held->push($tc);
                 }
             }
 

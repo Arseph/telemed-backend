@@ -43,6 +43,7 @@ use App\Models\PatientV2;
 use App\Services\NotificationService;
 use App\Services\PhysicianScheduleService;
 use App\Services\RequestOutcomeService;
+use App\Services\TeleconsultOutcomeService;
 use Illuminate\Validation\ValidationException;
 
 class TeleController extends Controller
@@ -55,8 +56,15 @@ class TeleController extends Controller
         $outcomes = app(RequestOutcomeService::class);
         $outcomes->expireStale($user->id);
         $outcomes->expireStale(null, $user->id);
+        // Same for accepted consults that were never started
+        $consults = app(TeleconsultOutcomeService::class);
+        $consults->closeMissed($user->id);
+        $consults->closeMissed(null, $user->id);
+        $consults->nudgeLate($user->id);
+        $consults->nudgeLate(null, $user->id);
         $keyword = $request->view_all ? '' : $request->date_range;
-        $data = Teleconsult::select('teleconsults.*', 'teleconsults.id as meetID', 'teleconsults.user_id as Creator', 'teleconsults.doctor_id as RequestTo', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname', 'pat.pat_birthDate as dob', 'pat.sex_code as sex', 'pat.civil_stat_code as civil_status', 'pat.id as PatID')->leftJoin('tbl_master_patient as pat', 'teleconsults.patient_id', '=', 'pat.id');
+        // Today's list keeps cancelled consults (shown as Cancelled, with the reason)
+        $data = Teleconsult::withoutGlobalScope('notCancelled')->select('teleconsults.*', 'teleconsults.id as meetID', 'teleconsults.user_id as Creator', 'teleconsults.doctor_id as RequestTo', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname', 'pat.pat_birthDate as dob', 'pat.sex_code as sex', 'pat.civil_stat_code as civil_status', 'pat.id as PatID')->leftJoin('tbl_master_patient as pat', 'teleconsults.patient_id', '=', 'pat.id');
         if ($keyword) {
             $date_start = date('Y-m-d', strtotime(explode(' - ', $request->date_range)[0]));
             $date_end = date('Y-m-d', strtotime(explode(' - ', $request->date_range)[1]));
@@ -73,6 +81,15 @@ class TeleController extends Controller
             ->orderBy('teleconsults.date_meeting', 'asc')
             ->get();
         $data->load('encoded.facility');
+        // For the not started ones: is the physician in another call (then nothing
+        // is cancelled), and when it is cancelled as missed (later if a call ran over)
+        foreach ($data as $row) {
+            if ($row->isCancelled() || (int) $row->is_started || (int) $row->is_finished || !$row->from_time) {
+                continue;
+            }
+            $row->doctor_in_call = (bool) $consults->callInProgress((int) $row->doctor_id, (int) $row->id);
+            $row->cancels_at = $consults->deadlineFor($row)->format('Y-m-d H:i:s');
+        }
         $patients = PatientV2::select(
             'tbl_master_patient.*',
             'bar.brg_name as barangay',
@@ -981,6 +998,10 @@ class TeleController extends Controller
                     'to_time' => $endtime,
                     'title' => $meet->title,
                     'on_hold' => 0,
+                    // New time: its reminder and "not started" notices go out again
+                    'reminded_at' => null,
+                    'late_notified_at' => null,
+                    'busy_notified_at' => null,
                 ]);
                 $teleconsult = $onHold;
             } else {
@@ -1202,7 +1223,7 @@ class TeleController extends Controller
     {
         $tel = Teleconsult::find($req->consult_id);
         if (!$tel) {
-            return response()->json(['message' => 'This teleconsultation is not available. It may have been put on hold by the physician.'], 404);
+            return $this->unavailableConsult($req->consult_id);
         }
 
         return response()->json($tel);
@@ -1212,14 +1233,25 @@ class TeleController extends Controller
     {
         $user = Auth::user();
         $userfac = $user->facility?->facilityname;
+        // Not started MISSED_HOURS after its time: it is closed, not started
+        app(TeleconsultOutcomeService::class)->closeMissed($user->id);
         $tel = Teleconsult::find($req->consult_id);
-        $start_time = now();
-        if ($tel) {
-            $create_data = [
-                'is_started' => 1,
-                'start_time' => $start_time,
-            ];
-            if ($tel->user_id != $user->id) {
+        if (!$tel) {
+            return $this->unavailableConsult($req->consult_id);
+        }
+
+        // Only the consult's physician starts it (also when they booked it themselves)
+        if ((int) $tel->doctor_id === (int) $user->id) {
+            if (!$tel->start_time) {
+                // Conditional (the global scope adds "not cancelled"), so a cancel
+                // landing at the same moment either wins or loses cleanly
+                $started = Teleconsult::whereKey($tel->id)->whereNull('start_time')
+                    ->update(['is_started' => 1, 'start_time' => now()]);
+                if (!$started && !Teleconsult::find($tel->id)) {
+                    return $this->unavailableConsult($req->consult_id);
+                }
+            }
+            if ((int) $tel->user_id !== (int) $user->id) {
                 app(NotificationService::class)->notify(
                     (int) $tel->user_id,
                     'started',
@@ -1228,13 +1260,47 @@ class TeleController extends Controller
                     '/homes?tab=join',
                     ['meet_id' => $tel->id],
                 );
-                if (!$tel->start_time) {
-                    $tel = $tel->update($create_data);
-                }
             }
-            $tel = Teleconsult::find($req->consult_id);
+        }
 
-            return response()->json($tel);
+        return response()->json(Teleconsult::find($req->consult_id));
+    }
+
+    /**
+     * Cancel a teleconsult before it starts ("Can't start" for the physician,
+     * Cancel for the requester), with a reason the other side sees. With
+     * reschedule=1 the physician instead moves it back to their Pending queue
+     * to choose another time (as a day off does).
+     */
+    public function cancelConsult($id, Request $req, TeleconsultOutcomeService $consults)
+    {
+        $data = $req->validate([
+            // Copied into request remarks (varchar 255) after "Cancelled by the physician: "
+            'reason' => ['required', 'string', 'max:200'],
+            'reschedule' => ['nullable', 'boolean'],
+        ], [
+            'reason.required' => 'Please give a reason.',
+        ]);
+
+        $result = $consults->cancel((int) $id, Auth::user(), $data['reason'], $req->boolean('reschedule'));
+
+        return response()->json([
+            'message' => $result['outcome'] === 'on_hold'
+                ? 'Moved to your Pending requests. Choose another time there, or reject it.'
+                : 'Teleconsultation cancelled. The other side has been notified.',
+            'outcome' => $result['outcome'],
+        ]);
+    }
+
+    /** Why a teleconsult can't be entered: cancelled (with the reason) or on hold. */
+    private function unavailableConsult($id)
+    {
+        $tel = Teleconsult::withoutGlobalScopes()->find($id);
+        if ($tel?->isCancelled()) {
+            return response()->json([
+                'message' => 'This teleconsultation was cancelled: ' . rtrim((string) $tel->cancel_reason, '.') . '.',
+                'cancelled' => true,
+            ], 409);
         }
 
         return response()->json(['message' => 'This teleconsultation is not available. It may have been put on hold by the physician.'], 404);

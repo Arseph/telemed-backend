@@ -33,6 +33,9 @@ class RequestOutcomeService
      */
     public const RECONFIRM_HOURS = 24;
 
+    /** Remarks of a request its requester withdrew (status Declined), before the reason. */
+    public const WITHDRAWN_PREFIX = 'Withdrawn by the requester: ';
+
     public const RECONFIRM_EXPIRED_REMARK = 'The physician did not choose a new time within ' . self::RECONFIRM_HOURS . ' hours. Please request another time.';
 
     /** Requests that expired longer ago than this are closed without a notification. */
@@ -232,6 +235,52 @@ class RequestOutcomeService
         }
 
         return $closed;
+    }
+
+    /**
+     * The requester withdraws their own Pending request (not yet answered).
+     * Re-confirmations (meet_id set) are withdrawn through the teleconsult's
+     * cancel instead, since their on-hold teleconsult must be cancelled too.
+     * Claimed with a status check, so an accept at the same moment wins or
+     * loses cleanly. The physician is told (no chime: nothing for them to do).
+     */
+    public function withdraw(int $id, User $by, string $reason): PendingMeeting
+    {
+        $reason = rtrim(trim($reason), ' .');
+
+        $p = PendingMeeting::with(['encoded:id,facility_id', 'encoded.facility:id,facilityname'])->find($id);
+        if (!$p || (int) $p->user_id !== (int) $by->id) {
+            abort(404, 'Request not found.');
+        }
+        if ($p->meet_id) {
+            abort(409, 'This request was already accepted. Cancel it from Join, or withdraw it from My Requests if it is waiting to be re-confirmed.');
+        }
+
+        $changed = PendingMeeting::whereKey($p->id)
+            ->where('status', 'Pending')
+            ->whereNull('meet_id')
+            ->update(['status' => 'Declined', 'remarks' => mb_substr(self::WITHDRAWN_PREFIX . $reason, 0, 255)]);
+        if (!$changed) {
+            $p->refresh();
+            abort(409, $p->status === 'Accept'
+                ? 'The physician has just accepted this request. Cancel it from Join if you no longer need it.'
+                : 'This request was already closed.');
+        }
+
+        $this->notifier->notify(
+            (int) $p->doctor_id,
+            'withdrawn',
+            'Request withdrawn',
+            trim(implode(' · ', array_filter([
+                $p->encoded?->facility?->facilityname,
+                $p->sched_date ? $this->when($p) : null,
+                $p->title,
+            ]))) . '. Reason: ' . $reason . '.',
+            '/homes?tab=pending',
+            ['request_id' => $p->id],
+        );
+
+        return $p->refresh();
     }
 
     private function when(PendingMeeting $p): string

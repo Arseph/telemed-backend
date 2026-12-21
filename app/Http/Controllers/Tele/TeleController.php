@@ -930,13 +930,15 @@ class TeleController extends Controller
                 abort(404, 'Request not found.');
             }
             if ($meet->status !== 'Pending') {
-                $closedBecause = $meet->remarks === RequestOutcomeService::RECONFIRM_EXPIRED_REMARK
+                $closedBecause = str_starts_with((string) $meet->remarks, RequestOutcomeService::WITHDRAWN_PREFIX)
+                    ? 'The requester withdrew this request.'
+                    : ($meet->remarks === RequestOutcomeService::RECONFIRM_EXPIRED_REMARK
                     ? 'No new time was chosen within ' . RequestOutcomeService::RECONFIRM_HOURS . ' hours, so this re-confirmation was closed. The requester has been asked to request another time.'
                     : (in_array($meet->remarks, [RequestOutcomeService::EXPIRED_REMARK, RequestOutcomeService::PASSED_REMARK], true)
                     ? 'This request expired without a reply and was closed. The requester has been asked to choose another time.'
                     : ($meet->remarks === RequestOutcomeService::LOST_REMARK
                         ? 'You already accepted another request for this time, so this one was closed.'
-                        : 'This request was already ' . strtolower($meet->status) . '.'));
+                        : 'This request was already ' . strtolower($meet->status) . '.')));
                 abort(409, $closedBecause);
             }
 
@@ -1294,6 +1296,24 @@ class TeleController extends Controller
                 : 'Teleconsultation cancelled. The other side has been notified.',
             'outcome' => $result['outcome'],
         ]);
+    }
+
+    /**
+     * The requester withdraws their own Pending request, with a reason the
+     * physician sees. Re-confirmations go through cancelConsult instead.
+     */
+    public function withdrawRequest($id, Request $req, RequestOutcomeService $outcomes)
+    {
+        $data = $req->validate([
+            // Copied into remarks (varchar 255) after "Withdrawn by the requester: "
+            'reason' => ['required', 'string', 'max:200'],
+        ], [
+            'reason.required' => 'Please give a reason.',
+        ]);
+
+        $outcomes->withdraw((int) $id, Auth::user(), $data['reason']);
+
+        return response()->json(['message' => 'Request withdrawn. The physician has been notified.', 'outcome' => 'withdrawn']);
     }
 
     /** Why a teleconsult can't be entered: cancelled (with the reason) or on hold. */

@@ -12,6 +12,82 @@ class PatientV2 extends Model implements Auditable
     
     public $timestamps = false; // disable default timestamp
 
+    /** users.level values that see every patient. */
+    private const ALL_ACCESS_LEVELS = ['superadmin', 'admin'];
+
+    /**
+     * Patients this user may open: their facility's (editableBy), those they consult
+     * on (historyWritableBy), and those in a request still waiting for an answer.
+     * A declined, expired or withdrawn request gives nothing. See config/telemed.php.
+     */
+    public function scopeVisibleTo($query, User $user)
+    {
+        if (config('telemed.patient_access') === 'all' || self::seesAll($user)) {
+            return $query;
+        }
+
+        return $query->where(fn ($q) => $q
+            ->where(fn ($q) => $q->historyWritableBy($user))
+            ->orWhereIn($this->qualifyColumn('id'), self::openRequestsOf($user)));
+    }
+
+    /**
+     * Patients whose profile details this user may change: those of their facility,
+     * which is where the patient was added (facility_id, set once in storeOrUpdate).
+     */
+    public function scopeEditableBy($query, User $user)
+    {
+        if (self::seesAll($user)) {
+            return $query;
+        }
+
+        $facility = $this->qualifyColumn('facility_id');
+
+        return $query->where(function ($q) use ($user, $facility) {
+            // Older patients whose facility isn't known: only who is on record for them
+            $q->where(fn ($q) => $q->whereNull($facility)->where($this->qualifyColumn('userid'), $user->id));
+            if ($user->facility_id) {
+                $q->orWhere($facility, $user->facility_id);
+            }
+        });
+    }
+
+    /**
+     * Patients whose medical history this user may add to: the editable ones, and
+     * those in a consultation of theirs that was accepted (also once finished, or
+     * while it waits for a new time). The routes let only doctors get this far.
+     */
+    public function scopeHistoryWritableBy($query, User $user)
+    {
+        if (self::seesAll($user)) {
+            return $query;
+        }
+
+        $id = $this->qualifyColumn('id');
+
+        return $query->where(fn ($q) => $q
+            ->where(fn ($q) => $q->editableBy($user))
+            // Cancelled and on-hold ones are left out by Teleconsult's global scopes
+            ->orWhereIn($id, Teleconsult::select('patient_id')->where(self::participant($user)))
+            ->orWhereIn($id, self::openRequestsOf($user)->whereNotNull('meet_id')));
+    }
+
+    private static function seesAll(User $user): bool
+    {
+        return in_array($user->level, self::ALL_ACCESS_LEVELS, true);
+    }
+
+    private static function openRequestsOf(User $user)
+    {
+        return PendingMeeting::select('patient_id')->where('status', 'Pending')->where(self::participant($user));
+    }
+
+    /** The requester or the physician of a request or consultation. */
+    private static function participant(User $user): \Closure
+    {
+        return fn ($q) => $q->where('user_id', $user->id)->orWhere('doctor_id', $user->id);
+    }
+
     public function barangay() {
         return $this->belongsTo(Barangay::class, 'bgycode', 'brg_psgc');
     }

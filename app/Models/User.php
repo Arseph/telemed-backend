@@ -78,14 +78,25 @@ class User extends Authenticatable implements Auditable
         return $this->status === 'active';
     }
 
+    /**
+     * Ends this user's sign-ins, except the token given, and stops push notifications
+     * to all their devices: one that may still use the account registers again.
+     */
+    public function signOutDevices(?int $keepTokenId = null): void
+    {
+        $this->tokens()->when($keepTokenId, fn ($q) => $q->whereKeyNot($keepTokenId))->delete();
+        DeviceToken::where('user_id', $this->id)->delete();
+    }
+
     protected static function booted(): void
     {
         // Deactivating an account (deactivate button, edit form, anything else that
         // saves the status) signs it out everywhere.
         static::saved(function (User $user) {
             if ($user->wasChanged('status') && !$user->isActive()) {
-                $user->tokens()->delete();
+                $user->signOutDevices();
             }
         });
+        static::deleted(fn (User $user) => $user->signOutDevices());
     }
 }

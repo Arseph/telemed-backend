@@ -9,6 +9,7 @@ use App\Models\Diagnosis;
 use App\Models\MedicalHistory;
 use App\Models\MedicalHistorySnapshot;
 use App\Models\PatientProblem;
+use App\Models\PatientV2;
 use App\Services\MedicalHistorySnapshotService;
 use Illuminate\Http\Request;
 
@@ -54,8 +55,9 @@ class MedicalHistoryController extends Controller
      * Returns data: null rather than 404 when there is nothing yet — an empty history
      * is a normal state for a patient, not an error.
      */
-    public function show($patientId)
+    public function show(Request $request, $patientId)
     {
+        $this->ensureVisible($request, $patientId);
         $record = MedicalHistory::where('patient_id', $patientId)->first();
 
         return response()->json([
@@ -64,7 +66,25 @@ class MedicalHistoryController extends Controller
             'diagnosis' => $record?->icd10
                 ? Diagnosis::find($record->icd10, ['id', 'diagcode', 'diagdesc'])
                 : null,
+            'can_edit' => PatientV2::historyWritableBy($request->user())->whereKey($patientId)->exists(),
         ]);
+    }
+
+    /** 404 unless the patient is one this doctor may open. */
+    private function ensureVisible(Request $request, $patientId): void
+    {
+        abort_unless(PatientV2::visibleTo($request->user())->whereKey($patientId)->exists(), 404, 'Patient not found.');
+    }
+
+    /** Also 403 when they may only read, e.g. the request is not accepted yet. */
+    private function ensureWritable(Request $request, $patientId): void
+    {
+        $this->ensureVisible($request, $patientId);
+        abort_unless(
+            PatientV2::historyWritableBy($request->user())->whereKey($patientId)->exists(),
+            403,
+            'You can add to this medical history once you accept the consultation.'
+        );
     }
 
     /**
@@ -88,6 +108,8 @@ class MedicalHistoryController extends Controller
             'oral_agents' => 'nullable|boolean',
             'hyper_med' => 'nullable|boolean',
         ]);
+
+        $this->ensureWritable($request, $validated['patient_id']);
 
         $data = collect($request->only(self::FILLABLE))
             ->map(fn ($v) => $v === '' ? null : $v)
@@ -185,8 +207,10 @@ class MedicalHistoryController extends Controller
      * The ICD-10 row is eager-loaded so the client can render the code and
      * description without a lookup per problem.
      */
-    public function problems($patientId)
+    public function problems(Request $request, $patientId)
     {
+        $this->ensureVisible($request, $patientId);
+
         $problems = PatientProblem::with('diagnosis:id,diagcode,diagdesc')
             ->where('patient_id', $patientId)
             ->orderByRaw("status = 'resolved'")
@@ -213,6 +237,13 @@ class MedicalHistoryController extends Controller
             'notes' => 'nullable|string|max:255',
         ]);
 
+        $this->ensureWritable($request, $validated['patient_id']);
+
+        // The problem must already be this patient's: an id can't move it from another
+        $existing = isset($validated['id'])
+            ? PatientProblem::where('patient_id', $validated['patient_id'])->findOrFail($validated['id'])
+            : null;
+
         // A problem needs something to call it by: either an ICD-10 entry or text.
         if (empty($validated['diagnosis_id']) && trim((string) ($validated['problem'] ?? '')) === '') {
             return response()->json([
@@ -236,8 +267,8 @@ class MedicalHistoryController extends Controller
             $data['resolved_date'] = null;
         }
 
-        $problem = isset($validated['id'])
-            ? tap(PatientProblem::findOrFail($validated['id']))->update($data)
+        $problem = $existing
+            ? tap($existing)->update($data)
             : PatientProblem::create($data);
 
         $snapshots->capture($data['patient_id'], MedicalHistorySnapshot::REASON_PROBLEM, $request->input('meeting_id'));
@@ -246,7 +277,7 @@ class MedicalHistoryController extends Controller
             'status' => 'success',
             'message' => 'Problem saved.',
             'data' => $problem->fresh()->load('diagnosis:id,diagcode,diagdesc'),
-        ], isset($validated['id']) ? 200 : 201);
+        ], $existing ? 200 : 201);
     }
 
     /**
@@ -260,6 +291,7 @@ class MedicalHistoryController extends Controller
     {
         $problem = PatientProblem::findOrFail($id);
         $patientId = $problem->patient_id;
+        $this->ensureWritable($request, $patientId);
 
         $problem->delete();
 
@@ -281,6 +313,8 @@ class MedicalHistoryController extends Controller
      */
     public function snapshots(Request $request, $patientId)
     {
+        $this->ensureVisible($request, $patientId);
+
         $query = MedicalHistorySnapshot::with('user:id,fname,lname')
             ->where('patient_id', $patientId);
 
@@ -302,9 +336,10 @@ class MedicalHistoryController extends Controller
     }
 
     /** One snapshot, including the stored state. */
-    public function showSnapshot($id)
+    public function showSnapshot(Request $request, $id)
     {
         $snapshot = MedicalHistorySnapshot::with('user:id,fname,lname')->findOrFail($id);
+        $this->ensureVisible($request, $snapshot->patient_id);
 
         return response()->json([
             'status' => 'success',

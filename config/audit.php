@@ -88,7 +88,8 @@ return [
     |
     */
 
-    'exclude' => [],
+    // Password hashes must not be copied into the audit trail
+    'exclude' => ['password', 'remember_token'],
 
     /*
     |--------------------------------------------------------------------------

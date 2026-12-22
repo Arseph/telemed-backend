@@ -98,7 +98,8 @@ class TeleController extends Controller
             });
         }
         $data_req = $data_req->where('pending_meetings.doctor_id', '=', $user->id)->orderBy('pending_meetings.id', 'desc')->get();
-        $data_req->load('facility', 'patient');
+        // Not the patient record: a declined or expired request gives no access to it
+        $data_req->load('facility');
         $data_my_req = PendingMeeting::select('pending_meetings.*', 'pending_meetings.id as meetID', 'pending_meetings.created_at as reqDate', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname')->leftJoin('tbl_master_patient as pat', 'pending_meetings.patient_id', '=', 'pat.id')->where('pending_meetings.user_id', '=', $user->id)->orderBy('pending_meetings.id', 'desc')->get();
         $data_my_req->load('facility', 'doctor');
         $facilities = Facility::select('id', 'facilityname')->orderBy('facilityname', 'asc')->get();

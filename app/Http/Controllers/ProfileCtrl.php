@@ -101,7 +101,7 @@ class ProfileCtrl extends Controller
                 $user->save();
 
                 // Sign out every other device; this one stays signed in
-                $user->tokens()->whereKeyNot($user->currentAccessToken()->getKey())->delete();
+                $user->signOutDevices($user->currentAccessToken()->getKey());
                 return response()->json(['message' => 'Profile saved security']);
             } else {
                 return response()->json(['message' => 'Current password does not match'], 400);

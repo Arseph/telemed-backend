@@ -194,7 +194,7 @@ class UserController extends Controller
 
         $user->save();
         if (!empty($request->password)) {
-            $user->tokens()->delete(); // signed out everywhere, as resetPassword does
+            $user->signOutDevices(); // signed out everywhere, as resetPassword does
         }
 
         return response()->json([
@@ -218,7 +218,7 @@ class UserController extends Controller
         $user->save();
         // An admin reset usually means the old password was lost or known to someone
         // else: end every existing sign-in.
-        $user->tokens()->delete();
+        $user->signOutDevices();
 
         return response()->json([
             'message' => 'Password reset successfully',

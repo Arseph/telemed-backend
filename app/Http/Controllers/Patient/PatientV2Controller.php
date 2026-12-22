@@ -5,7 +5,9 @@ namespace App\Http\Controllers\Patient;
 use App\Http\Controllers\Controller;
 use App\Models\PatientV2;
 use App\Models\Teleconsult;
+use App\Models\User;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 /**
  * The patient master list. Every method is limited to the patients the signed-in
@@ -68,6 +70,11 @@ class PatientV2Controller extends Controller
 
         // Every word must match something, so "dela cruz juan" and "juan cruz" both work
         foreach (preg_split('/[\s,]+/', trim($data['search'] ?? ''), -1, PREG_SPLIT_NO_EMPTY) as $word) {
+            // The list shows "JUAN M.": the full stop isn't part of the name
+            $word = rtrim($word, '.');
+            if ($word === '') {
+                continue;
+            }
             $like = '%' . addcslashes($word, '%_\\') . '%';
             $query->where(function ($q) use ($like) {
                 // The name columns are varbinary, which compares case-sensitively
@@ -164,6 +171,16 @@ class PatientV2Controller extends Controller
             'pat_image' => 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
         ]);
 
+        // One save at a time per user, so a double click can't add the same patient twice
+        return DB::transaction(function () use ($request) {
+            User::whereKey($request->user()->id)->lockForUpdate()->first();
+
+            return $this->save($request);
+        });
+    }
+
+    private function save(Request $request)
+    {
         $user = $request->user();
         if ($request->filled('id')) {
             $patient = PatientV2::query()->visibleTo($user)->find($request->input('id'));
@@ -178,8 +195,9 @@ class PatientV2Controller extends Controller
                 return response()->json(['message' => 'Patient already exists in list'], 409);
             }
             $patient = new PatientV2();
-            // Who added them. Kept on later edits: it decides which facility sees the patient.
+            // Who added them and where. Kept on later edits: the facility decides who sees them.
             $patient->userid = $user->id;
+            $patient->facility_id = $user->facility_id ?: null;
             $patient->date_entered = now()->toDateString();
             $patient->time_entered = now()->toTimeString();
         }

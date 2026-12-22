@@ -32,8 +32,8 @@ class PatientV2 extends Model implements Auditable
     }
 
     /**
-     * Patients whose profile details this user may change: added by them or by
-     * someone at their facility.
+     * Patients whose profile details this user may change: those of their facility,
+     * which is where the patient was added (facility_id, set once in storeOrUpdate).
      */
     public function scopeEditableBy($query, User $user)
     {
@@ -41,14 +41,13 @@ class PatientV2 extends Model implements Auditable
             return $query;
         }
 
-        $encoder = $this->qualifyColumn('userid');
+        $facility = $this->qualifyColumn('facility_id');
 
-        return $query->where(function ($q) use ($user, $encoder) {
-            $q->where($encoder, $user->id)
-                // The encoder's account is gone: without this nobody could correct them
-                ->orWhereNotIn($encoder, User::select('id'));
+        return $query->where(function ($q) use ($user, $facility) {
+            // Older patients whose facility isn't known: only who is on record for them
+            $q->where(fn ($q) => $q->whereNull($facility)->where($this->qualifyColumn('userid'), $user->id));
             if ($user->facility_id) {
-                $q->orWhereIn($encoder, User::select('id')->where('facility_id', $user->facility_id));
+                $q->orWhere($facility, $user->facility_id);
             }
         });
     }

@@ -12,8 +12,8 @@ return [
     | a consultation's own two participants, for its forms) can read:
     |
     | facility  patients added by their own facility, patients in an accepted or
-    |           finished consultation of theirs or in a request still waiting for an
-    |           answer, and patients whose encoder's account no longer exists
+    |           finished consultation of theirs, and in a request still waiting for an
+    |           answer
     | all       every patient
     |
     | Either way, only the facility that added a patient can change their details, and

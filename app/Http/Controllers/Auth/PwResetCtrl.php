@@ -8,6 +8,7 @@ use App\Http\Controllers\Controller;
 use App\Support\LoginThrottle;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Carbon\Carbon;
@@ -29,7 +30,8 @@ class PwResetCtrl extends Controller
 
         // Same answer whether or not the account exists, so this can't be used to find accounts
         $sent = response()->json(['message' => 'If that email has an account, a reset link has been sent to it.']);
-        if (!User::where('email', $request->email)->exists()) {
+        $user = $this->accountOf($request->email);
+        if (!$user) {
             return $sent;
         }
 
@@ -37,17 +39,31 @@ class PwResetCtrl extends Controller
         $token = Str::random(60);
         
         // Insert the token into the password_resets table
-        DB::table('password_resets')->updateOrInsert(
-            ['email' => $request->email],
-            // Hashed: only the emailed link holds the token itself
-            ['token' => hash('sha256', $token), 'created_at' => Carbon::now()]
-        );
-
-        // Send email to the user
-        Mail::send('emails.password_reset', ['token' => $token, 'email' => $request->email], function($message) use ($request) {
-            $message->to($request->email);
-            $message->subject('Password Reset Request');
+        DB::transaction(function () use ($user, $token) {
+            // One at a time: a double click must not leave two tokens behind
+            User::whereKey($user->id)->lockForUpdate()->first();
+            DB::table('password_resets')->where('email', $user->email)->delete();
+            DB::table('password_resets')->insert([
+                'email' => $user->email,
+                // Hashed: only the emailed link holds the token itself
+                'token' => hash('sha256', $token),
+                'created_at' => Carbon::now(),
+            ]);
         });
+
+        // To the address on the account, never the one typed in the request. Sent after the
+        // response: a slow or failing mail server must not tell that the account exists.
+        $email = $user->email;
+        dispatch(function () use ($token, $email) {
+            try {
+                Mail::send('emails.password_reset', ['token' => $token, 'email' => $email], function ($message) use ($email) {
+                    $message->to($email);
+                    $message->subject('Password Reset Request');
+                });
+            } catch (\Throwable $e) {
+                Log::error('Password reset email not sent: ' . $e->getMessage());
+            }
+        })->afterResponse();
 
         return $sent;
     }
@@ -68,10 +84,9 @@ class PwResetCtrl extends Controller
             'token' => 'required|string',
             'password' => 'required|string|min:8',
         ]);
-        $reset = DB::table('password_resets')
-            ->where('email', $request->email)
-            ->first();
-        $user = User::where('email', $request->email)->first();
+        $user = $this->accountOf($request->email);
+        $reset = $user ? DB::table('password_resets')->where('email', $user->email)->get()
+            ->first(fn ($row) => $this->sameEmail($row->email, $user->email)) : null;
 
         if (!$reset || !$user || !hash_equals((string) $reset->token, hash('sha256', $request->token))) {
             $throttle->failed($request, $request->input('email'));
@@ -83,10 +98,21 @@ class PwResetCtrl extends Controller
         $user->password = Hash::make($request->password);
         $user->save();
         // Whoever had the old password is signed out everywhere.
-        $user->tokens()->delete();
-        DB::table('password_resets')->where('email', $request->email)->delete();
+        $user->signOutDevices();
+        DB::table('password_resets')->where('email', $user->email)->delete();
         $throttle->succeeded($request->input('email'));
 
         return response()->json(['message' => 'Password reset successfully.']);
+    }
+
+    /** The account with exactly this email. MySQL alone also matches accented look-alikes. */
+    private function accountOf(string $email): ?User
+    {
+        return User::where('email', $email)->get()->first(fn ($user) => $this->sameEmail($user->email, $email));
+    }
+
+    private function sameEmail(string $a, string $b): bool
+    {
+        return mb_strtolower(trim($a)) === mb_strtolower(trim($b));
     }
 }

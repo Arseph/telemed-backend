@@ -25,7 +25,13 @@ class PwResetCtrl extends Controller
         }
         $throttle->failed($request, $request->input('email'));
 
-        $request->validate(['email' => 'required|email|exists:users,email']);
+        $request->validate(['email' => 'required|string|email']);
+
+        // Same answer whether or not the account exists, so this can't be used to find accounts
+        $sent = response()->json(['message' => 'If that email has an account, a reset link has been sent to it.']);
+        if (!User::where('email', $request->email)->exists()) {
+            return $sent;
+        }
 
         // Create a new token
         $token = Str::random(60);
@@ -33,7 +39,8 @@ class PwResetCtrl extends Controller
         // Insert the token into the password_resets table
         DB::table('password_resets')->updateOrInsert(
             ['email' => $request->email],
-            ['token' => $token, 'created_at' => Carbon::now()]
+            // Hashed: only the emailed link holds the token itself
+            ['token' => hash('sha256', $token), 'created_at' => Carbon::now()]
         );
 
         // Send email to the user
@@ -42,7 +49,7 @@ class PwResetCtrl extends Controller
             $message->subject('Password Reset Request');
         });
 
-        return response()->json(['message' => 'Reset link sent successfully.']);
+        return $sent;
     }
 
     // Method to handle resetting the password
@@ -56,23 +63,23 @@ class PwResetCtrl extends Controller
         }
 
         $request->validate([
-            'email' => 'required|email|exists:users,email',
-            'token' => 'required',
-            'password' => 'required|min:8',
+            'email' => 'required|string|email',
+            // Must be text: MySQL treats a JSON number 0 as equal to most tokens
+            'token' => 'required|string',
+            'password' => 'required|string|min:8',
         ]);
         $reset = DB::table('password_resets')
             ->where('email', $request->email)
-            ->where('token', $request->token)
             ->first();
+        $user = User::where('email', $request->email)->first();
 
-        if (!$reset) {
+        if (!$reset || !$user || !hash_equals((string) $reset->token, hash('sha256', $request->token))) {
             $throttle->failed($request, $request->input('email'));
             return response()->json(['message' => 'Invalid token.'], 422);
         }
         if (Carbon::parse($reset->created_at)->addMinutes(60)->isPast()) {
             return response()->json(['message' => 'This password reset token is invalid or expired.'], 422);
         }
-        $user = User::where('email', $request->email)->first();
         $user->password = Hash::make($request->password);
         $user->save();
         // Whoever had the old password is signed out everywhere.

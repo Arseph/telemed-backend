@@ -82,7 +82,7 @@ class UserController extends Controller
             'license_no' => 'nullable|string|max:255',
             'accrediation_no' => 'nullable|string|max:255',
             'accrediation_validity' => 'nullable|date',
-            'picture' => 'nullable|image|max:2048',
+            'picture' => 'nullable|image|mimes:jpg,jpeg,png,gif,webp|max:2048',
         ]);
 
         $user = User::create([
@@ -167,7 +167,7 @@ class UserController extends Controller
             'license_no' => 'nullable|string|max:255',
             'accrediation_no' => 'nullable|string|max:255',
             'accrediation_validity' => 'nullable|date',
-            'picture' => 'nullable|image|max:2048',
+            'picture' => 'nullable|image|mimes:jpg,jpeg,png,gif,webp|max:2048',
         ]);
         if ($request->hasFile('picture')) {
             $user->picture = $this->storePicture($request);
@@ -193,6 +193,9 @@ class UserController extends Controller
         $user->level = $request->role;
 
         $user->save();
+        if (!empty($request->password)) {
+            $user->tokens()->delete(); // signed out everywhere, as resetPassword does
+        }
 
         return response()->json([
             'message' => 'User updated successfully',
@@ -237,7 +240,7 @@ class UserController extends Controller
             mkdir($destinationPath, 0755, true);
         }
 
-        $filename = time() . '_' . uniqid() . '.' . $request->file('picture')->getClientOriginalExtension();
+        $filename = time() . '_' . uniqid() . '.' . $request->file('picture')->extension();
         $request->file('picture')->move($destinationPath, $filename);
 
         return 'images/profilepictures/' . $filename;

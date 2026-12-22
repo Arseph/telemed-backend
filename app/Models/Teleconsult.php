@@ -11,6 +11,8 @@ class Teleconsult extends Model implements Auditable
     use \OwenIt\Auditing\Auditable;
     protected $table = 'teleconsults';
     protected $guarded = [];
+    // Left over from Zoom meetings; nothing in the app shows them
+    protected $hidden = ['password', 'video'];
 
     /**
      * A teleconsult put on hold by the physician's emergency/unavailability is
@@ -166,15 +168,12 @@ class Teleconsult extends Model implements Auditable
         };
     }
 
-    /** The user's doctor category name, or null if they have none. */
-    public function categoryOf(?int $userId): ?string
+    /** Has a doctor category, and not the one that marks a referring RHU user. */
+    public static function isDoctorAccount(User $user): bool
     {
-        if (!$userId) {
-            return null;
-        }
+        $category = $user->doccat?->category_name;
 
-        // Same model as the `doctor` relation, looked up by the user's id.
-        return $this->doctor()->getRelated()->find($userId)?->doccat?->category_name;
+        return $category !== null && mb_strtolower(trim($category)) !== mb_strtolower(self::RHU_CATEGORY);
     }
 
     /**
@@ -207,11 +206,12 @@ class Teleconsult extends Model implements Auditable
             return ['role' => $role, 'can_edit' => !$finished || $notesAfter, 'finished' => $finished];
         }
 
-        // Not on the call: any doctor (anyone whose category is not RHU Referring) may
+        // Not on the call: a doctor who may open the patient (PatientV2::visibleTo) can
         // read the consultation as the accepting doctor sees it, with both forms. Read only.
-        $category = $this->categoryOf($userId);
+        $user = $userId ? User::with('doccat')->find($userId) : null;
 
-        if ($category !== null && mb_strtolower(trim($category)) !== mb_strtolower(self::RHU_CATEGORY)) {
+        if ($user && self::isDoctorAccount($user)
+            && PatientV2::visibleTo($user)->whereKey($this->patient_id)->exists()) {
             return ['role' => 'accepter', 'can_edit' => false, 'finished' => $finished];
         }
 

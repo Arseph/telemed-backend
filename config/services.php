@@ -38,6 +38,15 @@ return [
         'secret' => env('REALTIME_SECRET'),
     ],
 
+    // TURN relay for video calls (CallAccessService). Set TURN_SECRET when coturn uses
+    // use-auth-secret, else TURN_USERNAME and TURN_CREDENTIAL.
+    'turn' => [
+        'url' => env('TURN_URL'),
+        'secret' => env('TURN_SECRET'),
+        'username' => env('TURN_USERNAME'),
+        'credential' => env('TURN_CREDENTIAL'),
+    ],
+
     // Firebase Cloud Messaging (push notifications). The service account is a
     // secret: it lives in .env only. The private key keeps its "\n" escapes there.
     'fcm' => [

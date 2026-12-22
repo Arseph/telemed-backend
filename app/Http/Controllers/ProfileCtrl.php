@@ -54,7 +54,7 @@ class ProfileCtrl extends Controller
             mkdir($destinationPath, 0755, true);
         }
         $file = $request->file('file');
-        $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
+        $filename = time() . '_' . uniqid() . '.' . $file->extension();
         $file->move($destinationPath, $filename);
 
         $user->update(['picture' => 'images/profilepictures/' . $filename]);
@@ -99,6 +99,9 @@ class ProfileCtrl extends Controller
                 $user->username = $req->userName;
                 $user->password = Hash::make($req->newPassword);
                 $user->save();
+
+                // Sign out every other device; this one stays signed in
+                $user->tokens()->whereKeyNot($user->currentAccessToken()->getKey())->delete();
                 return response()->json(['message' => 'Profile saved security']);
             } else {
                 return response()->json(['message' => 'Current password does not match'], 400);

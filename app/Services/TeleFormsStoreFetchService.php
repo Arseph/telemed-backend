@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Teleconsult;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 
@@ -22,6 +23,12 @@ class TeleFormsStoreFetchService
         return Teleconsult::find($meetingId)?->accessFor($request->user()?->id);
     }
 
+    /** A database error's full message repeats the values being saved, so log only MySQL's part. */
+    private function reason(\Exception $e): string
+    {
+        return $e instanceof QueryException ? (string) $e->getPrevious()?->getMessage() : $e->getMessage();
+    }
+
     private function otherRole(string $role): string
     {
         return $role === self::REQUESTER ? self::ACCEPTER : self::REQUESTER;
@@ -31,8 +38,6 @@ class TeleFormsStoreFetchService
     public function storeTeleform(Request $request, string $modelClass, string $resourceName)
     {
         try {
-            Log::info("Incoming {$resourceName} Request:", $request->all());
-
             // Convert empty strings to null
             $data = collect($request->all())->map(fn($v) => $v === '' ? null : $v)->toArray();
 
@@ -44,7 +49,8 @@ class TeleFormsStoreFetchService
             }
 
             // The role comes from the meeting, not from the client.
-            $access = $this->resolveAccess($request, (int) $data['meeting_id']);
+            $meetingId = is_scalar($data['meeting_id']) ? (int) $data['meeting_id'] : 0;
+            $access = $this->resolveAccess($request, $meetingId);
             if (!$access) {
                 return response()->json([
                     'message' => "You do not have access to this consultation.",
@@ -60,12 +66,12 @@ class TeleFormsStoreFetchService
             }
             $role = $access['role'];
 
-            // Ignore any role or owner the client tried to send.
-            unset($data['form_role'], $data['user_id']);
+            // Ignore any row, role or owner the client tried to send.
+            unset($data['id'], $data['meeting_id'], $data['form_role'], $data['user_id']);
 
             // One row per meeting per role: each user only ever writes their own form.
             $record = $modelClass::updateOrCreate(
-                ['meeting_id' => $data['meeting_id'], 'form_role' => $role],
+                ['meeting_id' => $meetingId, 'form_role' => $role],
                 $data + ['user_id' => $request->user()->id]
             );
 
@@ -78,11 +84,10 @@ class TeleFormsStoreFetchService
             ], $status === 'created' ? 201 : 200);
 
         } catch (\Exception $e) {
-            Log::error("{$resourceName} Save/Update Error:", ['error' => $e->getMessage()]);
+            Log::error("{$resourceName} Save/Update Error:", ['error' => $this->reason($e)]);
 
             return response()->json([
                 'message' => "Failed to save {$resourceName}.",
-                'error' => $e->getMessage(),
             ], 500);
         }
     }
@@ -98,8 +103,6 @@ class TeleFormsStoreFetchService
     public function getTeleform(string $modelClass, int $meeting_id, string $resourceName)
     {
         try {
-            Log::info("Fetching {$resourceName} for meeting_id: {$meeting_id}");
-
             $access = $this->resolveAccess(request(), $meeting_id);
             if (!$access) {
                 return response()->json([
@@ -129,11 +132,10 @@ class TeleFormsStoreFetchService
             ], 200);
 
         } catch (\Exception $e) {
-            Log::error("{$resourceName} Fetch Error:", ['error' => $e->getMessage()]);
+            Log::error("{$resourceName} Fetch Error:", ['error' => $this->reason($e)]);
 
             return response()->json([
                 'message' => "Failed to fetch {$resourceName}.",
-                'error' => $e->getMessage(),
             ], 500);
         }
     }

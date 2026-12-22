@@ -23,8 +23,12 @@ class FollowUpTeleconsults extends Command
         $closed = $consults->closeMissed();
         $nudged = $consults->nudgeLate();
         $abandoned = $consults->closeAbandoned();
+        $noShows = $consults->closeNoShows();
+        $waiting = $consults->nudgeWaiting();
+        $interrupted = $consults->closePaused();
 
-        $this->info("Late nudges sent for {$nudged}, missed teleconsultation(s) cancelled: {$closed}, abandoned call(s) closed: {$abandoned}.");
+        $this->info("Late nudges sent for {$nudged}, missed teleconsultation(s) cancelled: {$closed}, abandoned call(s) closed: {$abandoned}, "
+            . "requesters reminded to join: {$waiting}, no-shows closed: {$noShows}, paused calls closed: {$interrupted}.");
 
         return self::SUCCESS;
     }

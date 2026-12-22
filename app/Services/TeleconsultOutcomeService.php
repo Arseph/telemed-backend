@@ -27,6 +27,19 @@ use Illuminate\Support\Facades\DB;
  * - Abandoned: started but never ended (browser closed without End), it is
  *   finished BUSY_WINDOW_HOURS after it started (closeAbandoned).
  *
+ * And to one that started:
+ *
+ * - Leave for now (physician): paused, the requester told why; Resume (Start)
+ *   picks it up. Not resumed that day, it is closed as interrupted (closePaused).
+ * - Continue another day (physician): back to their Pending queue to re-confirm
+ *   a time, forms kept (leave).
+ * - Requester never joins: reminded after WAITING_NUDGE_MINUTES; the physician
+ *   may close it as "Requester didn't join" after NO_SHOW_MINUTES, and it is
+ *   closed so after NO_SHOW_AUTO_MINUTES (markNoShow, closeNoShows).
+ *
+ * outcome records how each one ended: completed, no_show, interrupted, missed,
+ * cancelled or auto_closed.
+ *
  * Every change is a conditional update on a not-started row, so a start, a
  * cancel and the scheduler can race without both winning.
  */
@@ -52,6 +65,24 @@ class TeleconsultOutcomeService
 
     public const MISSED_REMARK = 'The physician did not start the teleconsultation within ' . self::MISSED_HOURS . ' hours of its time. Please request another time.';
 
+    /** The physician started and the requester has not joined: they are reminded after this. */
+    public const WAITING_NUDGE_MINUTES = 5;
+
+    /** ...the physician may close it as "Requester didn't join" after this... */
+    public const NO_SHOW_MINUTES = 10;
+
+    /** ...and it is closed that way automatically after this. */
+    public const NO_SHOW_AUTO_MINUTES = 30;
+
+    public const NO_SHOW_REMARK = 'The requester did not join the teleconsultation. Please request another time.';
+
+    public const INTERRUPTED_REMARK = 'The physician left the teleconsultation and did not return that day. Please request another time.';
+
+    public const LEFT_PREFIX = 'Physician had to leave the call: ';
+
+    /** Outcomes after which the physician may still write their notes in the forms. */
+    public const NOTES_AFTER = ['no_show'];
+
     private const RELATIONS = ['doctor:id,fname,lname', 'encoded:id,facility_id', 'encoded.facility:id,facilityname'];
 
     public function __construct(private NotificationService $notifier) {}
@@ -70,7 +101,18 @@ class TeleconsultOutcomeService
         if (!$changed) {
             return false;
         }
+        $this->backToPending($tc, $doctor, $remarks);
 
+        return true;
+    }
+
+    /**
+     * The teleconsult's request goes back to Pending (a re-confirmation), at the
+     * same time, for the physician to accept at another time or reject. Same
+     * row, so its forms are kept.
+     */
+    private function backToPending(Teleconsult $tc, User $doctor, string $remarks): void
+    {
         $fields = [
             'status' => 'Pending',
             'sched_date' => Carbon::parse($tc->date_meeting)->toDateString(),
@@ -93,8 +135,6 @@ class TeleconsultOutcomeService
                 'meet_id' => $tc->id,
             ]);
         }
-
-        return true;
     }
 
     /**
@@ -150,6 +190,7 @@ class TeleconsultOutcomeService
                 'cancelled_at' => now(),
                 'cancelled_by' => $by->id,
                 'cancel_reason' => mb_substr($reason, 0, 255),
+                'outcome' => 'cancelled',
             ]);
             // Accept, or Pending when it was waiting to be re-confirmed
             PendingMeeting::where('meet_id', $tc->id)->whereIn('status', ['Accept', 'Pending'])->update([
@@ -176,6 +217,32 @@ class TeleconsultOutcomeService
         }
 
         return ['outcome' => $reschedule ? 'on_hold' : 'cancelled', 'teleconsult' => $tc];
+    }
+
+    /**
+     * Every follow-up below for one user's teleconsults, on either side (each Home
+     * load). One query and nothing more when none of theirs could need any.
+     */
+    public function followUpFor(int $userId): void
+    {
+        $now = Carbon::now();
+        $any = Teleconsult::where(fn ($q) => $q->where('doctor_id', $userId)->orWhere('user_id', $userId))
+            ->whereRaw('COALESCE(is_finished, 0) = 0')
+            // Covers CLOSE_WITHIN_HOURS, plus paused calls of any age (closePaused)
+            ->where(fn ($q) => $q->whereBetween(DB::raw('DATE(date_meeting)'), [$now->copy()->subHours(self::CLOSE_WITHIN_HOURS)->toDateString(), $now->toDateString()])
+                ->orWhere('start_time', '>', $now->copy()->subHours(self::CLOSE_WITHIN_HOURS))
+                ->orWhereNotNull('paused_at'))
+            ->exists();
+        if (!$any) {
+            return;
+        }
+
+        $this->closeMissed($userId, $userId);
+        $this->nudgeLate($userId, $userId);
+        $this->closeAbandoned($userId, $userId);
+        $this->closeNoShows($userId, $userId);
+        $this->nudgeWaiting($userId, $userId);
+        $this->closePaused($userId, $userId);
     }
 
     /** Nudge physicians whose teleconsult is LATE_MINUTES overdue. Returns how many. */
@@ -231,6 +298,8 @@ class TeleconsultOutcomeService
      * The physician's other teleconsult in progress (started, not ended, begun
      * within BUSY_WINDOW_HOURS), or null. Older unended calls are treated as
      * abandoned (browser closed without End), not as the physician being busy.
+     * A paused call (physician stepped away) does not count; a resumed one counts
+     * from when it resumed.
      */
     public function callInProgress(int $doctorId, ?int $exceptId = null): ?Teleconsult
     {
@@ -239,7 +308,8 @@ class TeleconsultOutcomeService
             ->when($exceptId, fn ($q) => $q->where('id', '!=', $exceptId))
             ->whereRaw('COALESCE(is_started, 0) = 1')
             ->whereRaw('COALESCE(is_finished, 0) = 0')
-            ->where('start_time', '>=', Carbon::now()->subHours(self::BUSY_WINDOW_HOURS))
+            ->whereNull('paused_at')
+            ->whereRaw('COALESCE(resumed_at, start_time) >= ?', [Carbon::now()->subHours(self::BUSY_WINDOW_HOURS)])
             ->first();
     }
 
@@ -281,7 +351,7 @@ class TeleconsultOutcomeService
                 $claimed = Teleconsult::whereKey($tc->id)
                     ->whereRaw('COALESCE(is_started, 0) = 0')
                     ->whereRaw('COALESCE(is_finished, 0) = 0')
-                    ->update(['cancelled_at' => $now, 'cancelled_by' => null, 'cancel_reason' => self::MISSED_REMARK]);
+                    ->update(['cancelled_at' => $now, 'cancelled_by' => null, 'cancel_reason' => self::MISSED_REMARK, 'outcome' => 'missed']);
                 if ($claimed) {
                     PendingMeeting::where('meet_id', $tc->id)->where('status', 'Accept')
                         ->update(['status' => 'Declined', 'remarks' => self::MISSED_REMARK]);
@@ -326,10 +396,13 @@ class TeleconsultOutcomeService
         $stale = Teleconsult::with(self::RELATIONS)
             ->whereRaw('COALESCE(is_started, 0) = 1')
             ->whereRaw('COALESCE(is_finished, 0) = 0')
-            ->where('start_time', '<=', $now->copy()->subHours(self::BUSY_WINDOW_HOURS))
+            // Paused calls close at the end of their day instead (closePaused)
+            ->whereNull('paused_at')
+            ->whereRaw('COALESCE(resumed_at, start_time) <= ?', [$now->copy()->subHours(self::BUSY_WINDOW_HOURS)])
             ->where('start_time', '>', $now->copy()->subHours(self::CLOSE_WITHIN_HOURS))
-            ->when($doctorId, fn ($q) => $q->where('doctor_id', $doctorId))
-            ->when($requesterId, fn ($q) => $q->where('user_id', $requesterId))
+            // Both given: either side
+            ->where(fn ($q) => $q->when($doctorId, fn ($q) => $q->where('doctor_id', $doctorId))
+                ->when($requesterId, fn ($q) => $q->orWhere('user_id', $requesterId)))
             ->get();
 
         $closed = 0;
@@ -341,7 +414,7 @@ class TeleconsultOutcomeService
 
             // Conditional: an End pressed at the same moment wins
             $claimed = Teleconsult::whereKey($tc->id)->whereRaw('COALESCE(is_finished, 0) = 0')
-                ->update(['is_finished' => 1, 'auto_closed_at' => $now]);
+                ->update(['is_finished' => 1, 'auto_closed_at' => $now, 'outcome' => 'auto_closed']);
             if (!$claimed) {
                 continue;
             }
@@ -358,6 +431,278 @@ class TeleconsultOutcomeService
         }
 
         return $closed;
+    }
+
+    /**
+     * The physician leaves a started call: for now (paused, meaning to come back
+     * today), or to continue another day (back to their Pending queue to
+     * re-confirm a time, as Can't start does; the forms are kept). The requester
+     * is told why.
+     *
+     * @return array{outcome: 'paused'|'on_hold', teleconsult: Teleconsult}
+     */
+    public function leave(int $id, User $by, string $reason, bool $continueLater): array
+    {
+        // The messages add their own full stop
+        $reason = rtrim(trim($reason), ' .');
+
+        $tc = DB::transaction(function () use ($id, $by, $reason, $continueLater) {
+            $tc = $this->lockedForPhysician($id, $by, 'Only the physician can leave a teleconsultation for later.');
+            if (!(int) $tc->is_started) {
+                abort(409, 'This teleconsultation has not started. Use Can\'t start instead.');
+            }
+
+            if ($continueLater) {
+                // Not started again: it starts afresh at the re-confirmed time
+                $tc->update([
+                    'on_hold' => 1,
+                    'is_started' => 0,
+                    'start_time' => null,
+                    'joined_at' => null,
+                    'waiting_notified_at' => null,
+                    'paused_at' => null,
+                    'pause_reason' => null,
+                    'resumed_at' => null,
+                    'reminded_at' => null,
+                    'late_notified_at' => null,
+                    'busy_notified_at' => null,
+                ]);
+                $this->backToPending($tc, $by, self::LEFT_PREFIX . $reason);
+            } else {
+                $tc->update(['paused_at' => now(), 'pause_reason' => mb_substr($reason, 0, 255)]);
+            }
+
+            return $tc;
+        });
+
+        $tc->load(self::RELATIONS);
+        if ((int) $tc->user_id !== (int) $tc->doctor_id) {
+            $doctorName = ucfirst($this->doctorName($tc));
+            if ($continueLater) {
+                $this->notifier->notify((int) $tc->user_id, 'reconfirm', 'Teleconsultation to continue another day', $doctorName . ' had to leave ' . $tc->title . ': ' . $reason . '. They will confirm a new time. What was written in its forms is kept.', '/homes?tab=requests', ['meet_id' => $tc->id]);
+            } else {
+                $this->notifier->notify((int) $tc->user_id, 'paused', 'Physician stepped away', $doctorName . ' had to step away from ' . $tc->title . ': ' . $reason . '. You will be notified when they return. If they do not return today, the teleconsultation is closed.', '/homes?tab=join', ['meet_id' => $tc->id]);
+            }
+        }
+
+        return ['outcome' => $continueLater ? 'on_hold' : 'paused', 'teleconsult' => $tc];
+    }
+
+    /** The physician is back in a paused call. True if it was paused. */
+    public function resume(Teleconsult $tc): bool
+    {
+        $fields = ['paused_at' => null, 'pause_reason' => null, 'resumed_at' => now()];
+        if (!$tc->joined_at) {
+            // Waiting for the requester again: they are reminded again
+            $fields['waiting_notified_at'] = null;
+        }
+
+        return (bool) Teleconsult::whereKey($tc->id)->whereNotNull('paused_at')
+            ->whereRaw('COALESCE(is_finished, 0) = 0')
+            ->update($fields);
+    }
+
+    /**
+     * "Requester didn't join": the physician closes a call the requester never
+     * entered, NO_SHOW_MINUTES after it started (or resumed). The physician can
+     * still write their notes (NOTES_AFTER); the requester may request again.
+     */
+    public function markNoShow(int $id, User $by): Teleconsult
+    {
+        $tc = DB::transaction(function () use ($id, $by) {
+            $tc = $this->lockedForPhysician($id, $by, 'Only the physician can close a teleconsultation as not attended.');
+            if (!(int) $tc->is_started) {
+                abort(409, 'This teleconsultation has not started.');
+            }
+            if ($tc->joined_at) {
+                abort(409, 'The requester joined this teleconsultation. End it from the call instead.');
+            }
+            $allowedAt = $this->waitingSince($tc)->addMinutes(self::NO_SHOW_MINUTES);
+            if ($allowedAt->gt(Carbon::now())) {
+                abort(409, 'Please wait for the requester until ' . $allowedAt->format('g:i A') . '.');
+            }
+            $this->closeAsNoShow($tc);
+
+            return $tc;
+        });
+
+        $tc->load(self::RELATIONS);
+        $this->notifyNoShow($tc, false);
+
+        return $tc;
+    }
+
+    /** Remind requesters the physician is waiting in the call. Returns how many. */
+    public function nudgeWaiting(?int $doctorId = null, ?int $requesterId = null): int
+    {
+        $now = Carbon::now();
+        $waiting = $this->waitingForRequester($doctorId, $requesterId)
+            ->whereNull('waiting_notified_at')
+            ->whereRaw('COALESCE(resumed_at, start_time) <= ?', [$now->copy()->subMinutes(self::WAITING_NUDGE_MINUTES)])
+            ->whereRaw('COALESCE(resumed_at, start_time) > ?', [$now->copy()->subMinutes(self::NO_SHOW_AUTO_MINUTES)])
+            ->get();
+
+        $sent = 0;
+        foreach ($waiting as $tc) {
+            // Claim first, so overlapping runs never send twice
+            $claimed = Teleconsult::whereKey($tc->id)->whereNull('waiting_notified_at')->whereNull('joined_at')->whereNull('paused_at')
+                ->update(['waiting_notified_at' => $now]);
+            if (!$claimed) {
+                continue;
+            }
+            $since = $this->waitingSince($tc);
+            $this->notifier->notify((int) $tc->user_id, 'waiting', 'The physician is waiting for you', ucfirst($this->doctorName($tc)) . ' started ' . $tc->title . ' at ' . $since->format('g:i A') . ' and is waiting in the call. Join now. If you have not joined by ' . $since->copy()->addMinutes(self::NO_SHOW_AUTO_MINUTES)->format('g:i A') . ', it is closed and you can request another time.', '/homes?tab=join', ['meet_id' => $tc->id]);
+            $sent++;
+        }
+
+        return $sent;
+    }
+
+    /** Close calls the requester never joined, NO_SHOW_AUTO_MINUTES after they started. */
+    public function closeNoShows(?int $doctorId = null, ?int $requesterId = null): int
+    {
+        $now = Carbon::now();
+        $rows = $this->waitingForRequester($doctorId, $requesterId)
+            ->whereRaw('COALESCE(resumed_at, start_time) <= ?', [$now->copy()->subMinutes(self::NO_SHOW_AUTO_MINUTES)])
+            ->get();
+
+        $closed = 0;
+        foreach ($rows as $tc) {
+            if (!DB::transaction(fn () => $this->closeAsNoShow($tc))) {
+                continue;
+            }
+            $closed++;
+            if ($this->waitingSince($tc)->gt($now->copy()->subHours(self::NOTIFY_WITHIN_HOURS))) {
+                $this->notifyNoShow($tc, true);
+            }
+        }
+
+        return $closed;
+    }
+
+    /**
+     * Close calls paused (physician stepped away) and not resumed by the end of
+     * that day, as interrupted. finish_time is when it was paused.
+     */
+    public function closePaused(?int $doctorId = null, ?int $requesterId = null): int
+    {
+        $now = Carbon::now();
+        $rows = Teleconsult::with(self::RELATIONS)
+            ->whereNotNull('paused_at')
+            ->whereRaw('COALESCE(is_finished, 0) = 0')
+            ->where('paused_at', '<', Carbon::today())
+            // Both given: either side
+            ->where(fn ($q) => $q->when($doctorId, fn ($q) => $q->where('doctor_id', $doctorId))
+                ->when($requesterId, fn ($q) => $q->orWhere('user_id', $requesterId)))
+            ->get();
+
+        $closed = 0;
+        foreach ($rows as $tc) {
+            $claimed = DB::transaction(function () use ($tc) {
+                // Conditional: a Resume or End at the same moment wins
+                $claimed = Teleconsult::whereKey($tc->id)->whereNotNull('paused_at')
+                    ->whereRaw('COALESCE(is_finished, 0) = 0')
+                    ->update(['is_finished' => 1, 'finish_time' => DB::raw('paused_at'), 'outcome' => 'interrupted']);
+                if ($claimed) {
+                    PendingMeeting::where('meet_id', $tc->id)->where('status', 'Accept')
+                        ->update(['status' => 'Declined', 'remarks' => self::INTERRUPTED_REMARK]);
+                }
+
+                return $claimed;
+            });
+            if (!$claimed) {
+                continue;
+            }
+            $closed++;
+
+            $paused = Carbon::parse($tc->paused_at);
+            if ($paused->lt($now->copy()->subHours(self::NOTIFY_WITHIN_HOURS))) {
+                continue;
+            }
+            $body = $tc->title . ' was paused at ' . $paused->format('M j, g:i A') . ' and not resumed that day, so it was closed.';
+            $this->notifier->notify((int) $tc->doctor_id, 'finished', 'Teleconsultation closed: interrupted', $body, '/homes', ['meet_id' => $tc->id]);
+            if ((int) $tc->user_id !== (int) $tc->doctor_id) {
+                $this->notifier->notify((int) $tc->user_id, 'finished', 'Teleconsultation closed: interrupted', $body . ' Please request another time.', '/homes?tab=requests', ['meet_id' => $tc->id]);
+            }
+        }
+
+        return $closed;
+    }
+
+    /** Started, not ended, not paused, the requester not in it yet (and not the physician themselves). */
+    private function waitingForRequester(?int $doctorId, ?int $requesterId)
+    {
+        return Teleconsult::with(self::RELATIONS)
+            ->whereRaw('COALESCE(is_started, 0) = 1')
+            ->whereRaw('COALESCE(is_finished, 0) = 0')
+            ->whereNull('joined_at')
+            ->whereNull('paused_at')
+            ->whereColumn('user_id', '!=', 'doctor_id')
+            ->where('start_time', '>', Carbon::now()->subHours(self::CLOSE_WITHIN_HOURS))
+            // Both given: either side
+            ->where(fn ($q) => $q->when($doctorId, fn ($q) => $q->where('doctor_id', $doctorId))
+                ->when($requesterId, fn ($q) => $q->orWhere('user_id', $requesterId)));
+    }
+
+    /** Call inside a transaction. False if the requester joined (or it ended) meanwhile. */
+    private function closeAsNoShow(Teleconsult $tc): bool
+    {
+        $closed = Teleconsult::whereKey($tc->id)
+            ->whereRaw('COALESCE(is_started, 0) = 1')
+            ->whereRaw('COALESCE(is_finished, 0) = 0')
+            ->whereNull('joined_at')
+            ->update(['is_finished' => 1, 'finish_time' => Carbon::now(), 'outcome' => 'no_show', 'paused_at' => null, 'pause_reason' => null]);
+        if ($closed) {
+            PendingMeeting::where('meet_id', $tc->id)->where('status', 'Accept')
+                ->update(['status' => 'Declined', 'remarks' => self::NO_SHOW_REMARK]);
+        }
+
+        return (bool) $closed;
+    }
+
+    private function notifyNoShow(Teleconsult $tc, bool $automatic): void
+    {
+        if ((int) $tc->user_id !== (int) $tc->doctor_id) {
+            $this->notifier->notify((int) $tc->user_id, 'cancelled', 'Teleconsultation closed: you did not join', ucfirst($this->doctorName($tc)) . ' waited for you in ' . $tc->title . ' (' . $this->when($tc) . ') but you did not join, so it was closed. Please request another time.', '/homes?tab=requests', ['meet_id' => $tc->id]);
+        }
+        if ($automatic) {
+            $facility = $tc->encoded?->facility?->facilityname;
+            $this->notifier->notify((int) $tc->doctor_id, 'finished', 'Closed: the requester did not join', $tc->title . ($facility ? ' · ' . $facility : '') . ' was closed after ' . self::NO_SHOW_AUTO_MINUTES . ' minutes without the requester. You can still write your notes in its forms.', '/homes?tab=start', ['meet_id' => $tc->id]);
+        }
+    }
+
+    /** When the physician began waiting for the requester: the start, or the last resume. */
+    private function waitingSince(Teleconsult $tc): Carbon
+    {
+        return Carbon::parse($tc->resumed_at ?? $tc->start_time);
+    }
+
+    /** Lock the physician and their teleconsult for a change only they may make while it is open. */
+    private function lockedForPhysician(int $id, User $by, string $notPhysician): Teleconsult
+    {
+        $peek = Teleconsult::withoutGlobalScopes()->find($id);
+        if (!$peek || !in_array((int) $by->id, [(int) $peek->doctor_id, (int) $peek->user_id], true)) {
+            abort(404, 'Teleconsultation not found.');
+        }
+        if ((int) $by->id !== (int) $peek->doctor_id) {
+            abort(403, $notPhysician);
+        }
+
+        // Same per-physician lock as booking, accepting, cancelling and days off
+        User::whereKey($peek->doctor_id)->lockForUpdate()->first();
+        $tc = Teleconsult::withoutGlobalScopes()->lockForUpdate()->find($id);
+
+        if ($tc->isCancelled()) {
+            abort(409, 'This teleconsultation was cancelled.');
+        }
+        if ((int) $tc->on_hold) {
+            abort(409, 'This teleconsultation is waiting for you to choose another time, under Pending.');
+        }
+        if ((int) $tc->is_finished) {
+            abort(409, 'This teleconsultation has already ended.');
+        }
+
+        return $tc;
     }
 
     /** The scheduled end; past midnight when to_time is earlier than from_time. */
@@ -379,8 +724,9 @@ class TeleconsultOutcomeService
             ->whereRaw('COALESCE(is_finished, 0) = 0')
             ->whereNotNull('from_time')
             ->whereDate('date_meeting', '<=', Carbon::today())
-            ->when($doctorId, fn ($q) => $q->where('doctor_id', $doctorId))
-            ->when($requesterId, fn ($q) => $q->where('user_id', $requesterId));
+            // Both given: either side
+            ->where(fn ($q) => $q->when($doctorId, fn ($q) => $q->where('doctor_id', $doctorId))
+                ->when($requesterId, fn ($q) => $q->orWhere('user_id', $requesterId)));
     }
 
     private function doctorName(Teleconsult $tc): string

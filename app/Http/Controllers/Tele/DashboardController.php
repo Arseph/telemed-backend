@@ -17,6 +17,10 @@ class DashboardController extends Controller
     // src/utils/roles.ts.
     private const OPEN_TO_EVERYONE = true;
 
+    // Finished as a real consultation: ended by a person, closed after it was left
+    // open, or from before outcomes were recorded. Not "nobody joined" or "never resumed".
+    private const HELD = "SUM(is_finished = 1 AND (outcome IS NULL OR outcome IN ('completed', 'auto_closed')))";
+
     /**
      * Region-wide teleconsultation statistics for the admin Dashboard tab:
      * totals and consultations per month over the last 12 months.
@@ -31,7 +35,9 @@ class DashboardController extends Controller
 
         $totals = DB::table('teleconsults')
             ->selectRaw('COUNT(*) AS total')
-            ->selectRaw('SUM(is_finished = 1) AS finished')
+            ->selectRaw(self::HELD . ' AS finished')
+            ->selectRaw("SUM(outcome = 'no_show') AS no_show")
+            ->selectRaw("SUM(outcome = 'interrupted') AS interrupted")
             ->selectRaw('SUM(COALESCE(is_finished, 0) <> 1 AND date_meeting >= ?) AS upcoming', [$today])
             ->where('on_hold', 0)
             ->whereNull('cancelled_at') // cancelled before it started: never happened
@@ -43,7 +49,7 @@ class DashboardController extends Controller
         $counts = DB::table('teleconsults')
             ->selectRaw("DATE_FORMAT(date_meeting, '%Y-%m') AS month")
             ->selectRaw('COUNT(*) AS total')
-            ->selectRaw('SUM(is_finished = 1) AS finished')
+            ->selectRaw(self::HELD . ' AS finished')
             ->where('on_hold', 0)
             ->whereNull('cancelled_at') // cancelled before it started: never happened
             ->where('date_meeting', '>=', $start->toDateString())
@@ -70,6 +76,8 @@ class DashboardController extends Controller
                 'consultations' => (int) $totals->total,
                 'upcoming' => (int) $totals->upcoming,
                 'finished' => (int) $totals->finished,
+                'no_show' => (int) $totals->no_show,
+                'interrupted' => (int) $totals->interrupted,
                 'patients' => DB::table('tbl_master_patient')->count(),
             ],
             'monthly' => $monthly,

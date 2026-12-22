@@ -107,8 +107,9 @@ class RequestOutcomeService
         $candidates = PendingMeeting::with(['doctor:id,fname,lname', 'encoded:id,facility_id', 'encoded.facility:id,facilityname'])
             ->where('status', 'Pending')
             ->whereNull('meet_id')
-            ->when($doctorId, fn ($q, $v) => $q->where('doctor_id', $v))
-            ->when($requesterId, fn ($q, $v) => $q->where('user_id', $v))
+            // Both given: either side
+            ->where(fn ($q) => $q->when($doctorId, fn ($q, $v) => $q->where('doctor_id', $v))
+                ->when($requesterId, fn ($q, $v) => $q->orWhere('user_id', $v)))
             ->where(function ($q) use ($cutoff, $now) {
                 $q->where('updated_at', '<=', $cutoff)
                     ->orWhereDate('sched_date', '<', $now->toDateString())
@@ -184,8 +185,9 @@ class RequestOutcomeService
             ->where('status', 'Pending')
             ->whereNotNull('meet_id')
             ->where('updated_at', '<=', $now->copy()->subHours(self::RECONFIRM_HOURS))
-            ->when($doctorId, fn ($q, $v) => $q->where('doctor_id', $v))
-            ->when($requesterId, fn ($q, $v) => $q->where('user_id', $v))
+            // Both given: either side
+            ->where(fn ($q) => $q->when($doctorId, fn ($q, $v) => $q->where('doctor_id', $v))
+                ->when($requesterId, fn ($q, $v) => $q->orWhere('user_id', $v)))
             ->get();
 
         $closed = 0;
@@ -200,7 +202,7 @@ class RequestOutcomeService
                     Teleconsult::withoutGlobalScope('notOnHold')
                         ->whereKey($p->meet_id)
                         ->where('on_hold', 1)
-                        ->update(['cancelled_at' => $now, 'cancelled_by' => null, 'cancel_reason' => self::RECONFIRM_EXPIRED_REMARK]);
+                        ->update(['cancelled_at' => $now, 'cancelled_by' => null, 'cancel_reason' => self::RECONFIRM_EXPIRED_REMARK, 'outcome' => 'cancelled']);
                 }
 
                 return $changed;

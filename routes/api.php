@@ -302,6 +302,9 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
     Route::get('/start-consult', [TeleController::class, 'startConsult']);
     // "Can't start" (physician) / Cancel (requester), before the consult starts
     Route::post('/teleconsultation/{id}/cancel', [TeleController::class, 'cancelConsult'])->whereNumber('id');
+    // Started: the physician leaves for now / to another day, or closes it as nobody joined
+    Route::post('/teleconsultation/{id}/leave', [TeleController::class, 'leaveConsult'])->whereNumber('id');
+    Route::post('/teleconsultation/{id}/no-show', [TeleController::class, 'noShowConsult'])->whereNumber('id');
     // The requester withdraws a Pending request they sent
     Route::post('/requests/{id}/withdraw', [TeleController::class, 'withdrawRequest'])->whereNumber('id');
     Route::post('/stop-consult', [TeleController::class, 'stopConsult']);

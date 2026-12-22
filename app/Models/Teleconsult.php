@@ -199,7 +199,12 @@ class Teleconsult extends Model implements Auditable
         $finished = $this->isFinished();
 
         if ($role = $this->roleFor($userId)) {
-            return ['role' => $role, 'can_edit' => !$finished, 'finished' => $finished];
+            // Closed because the requester never joined: the physician may still
+            // write their notes (e.g. that the patient did not attend)
+            $notesAfter = $role === 'accepter'
+                && in_array($this->outcome, \App\Services\TeleconsultOutcomeService::NOTES_AFTER, true);
+
+            return ['role' => $role, 'can_edit' => !$finished || $notesAfter, 'finished' => $finished];
         }
 
         // Not on the call: any doctor (anyone whose category is not RHU Referring) may

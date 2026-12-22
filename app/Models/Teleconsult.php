@@ -22,6 +22,24 @@ class Teleconsult extends Model implements Auditable
         static::addGlobalScope('notOnHold', function ($query) {
             $query->where('teleconsults.on_hold', 0);
         });
+
+        // Cancelled before it started (by a participant, or missed): it frees the
+        // slot and can no longer be started or joined. Home's today list shows it
+        // anyway (withoutGlobalScope('notCancelled')) so both sides see why.
+        static::addGlobalScope('notCancelled', function ($query) {
+            $query->whereNull('teleconsults.cancelled_at');
+        });
+    }
+
+    public function isCancelled(): bool
+    {
+        return $this->cancelled_at !== null;
+    }
+
+    /** The scheduled start as a date-time (from_time on date_meeting). */
+    public function startsAt(): \Carbon\Carbon
+    {
+        return \Carbon\Carbon::parse(\Carbon\Carbon::parse($this->date_meeting)->toDateString() . ' ' . $this->from_time);
     }
 
     // public function patient() {
@@ -181,7 +199,12 @@ class Teleconsult extends Model implements Auditable
         $finished = $this->isFinished();
 
         if ($role = $this->roleFor($userId)) {
-            return ['role' => $role, 'can_edit' => !$finished, 'finished' => $finished];
+            // Closed because the requester never joined: the physician may still
+            // write their notes (e.g. that the patient did not attend)
+            $notesAfter = $role === 'accepter'
+                && in_array($this->outcome, \App\Services\TeleconsultOutcomeService::NOTES_AFTER, true);
+
+            return ['role' => $role, 'can_edit' => !$finished || $notesAfter, 'finished' => $finished];
         }
 
         // Not on the call: any doctor (anyone whose category is not RHU Referring) may

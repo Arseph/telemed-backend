@@ -15,7 +15,12 @@ use Illuminate\Support\Collection;
  *
  * A slot is free when it is inside the physician's hours for that weekday, the
  * date is not a day off, it starts at least LEAD_MINUTES from now, and it does
- * not overlap a scheduled teleconsult or another Pending request's held slot.
+ * not overlap a scheduled teleconsult.
+ *
+ * Pending requests do not hold their slot: several facilities may request the
+ * same time, and the slot is taken only when the physician accepts one of them
+ * (the others are then declined, see RequestOutcomeService). Each slot reports
+ * how many Pending requests it already has.
  */
 class PhysicianScheduleService
 {
@@ -42,7 +47,7 @@ class PhysicianScheduleService
     /**
      * Slots for one physician on one date.
      *
-     * @return array<int, array{from: string, to: string, available: bool, reason: ?string}>
+     * @return array<int, array{from: string, to: string, available: bool, reason: ?string, requests: int}>
      */
     public function slotsFor(int $doctorId, string $date, ?int $ignorePendingId = null): array
     {
@@ -109,7 +114,7 @@ class PhysicianScheduleService
     /**
      * Why $from-$to on $date cannot be scheduled for the physician, or null if it can:
      * 'unavailable' (inside a day off / emergency) or 'booked' (overlaps a
-     * teleconsult or another Pending request's held slot).
+     * scheduled teleconsult). Pending requests never block.
      */
     public function conflictFor(int $doctorId, string $date, string $from, string $to, ?int $ignorePendingId = null): ?string
     {
@@ -130,7 +135,8 @@ class PhysicianScheduleService
     }
 
     /**
-     * Everything slot computation needs for some physicians and a date range, in three queries.
+     * Everything slot computation needs for some physicians and a date range, in four queries.
+     * $ignorePendingId leaves that request out of the per-slot request counts.
      */
     private function loadContext(array $doctorIds, string $from, string $to, ?int $ignorePendingId = null): array
     {
@@ -160,8 +166,10 @@ class PhysicianScheduleService
                 'to' => $this->toMinutes($t->to_time),
             ]);
 
-        $holds = PendingMeeting::whereIn('doctor_id', $doctorIds)
+        // Requests waiting for an answer (re-confirmations excluded: their time is inside a day off)
+        $requests = PendingMeeting::whereIn('doctor_id', $doctorIds)
             ->where('status', 'Pending')
+            ->whereNull('meet_id')
             ->whereNotNull('sched_date')
             ->whereBetween('sched_date', [$from, $to])
             ->when($ignorePendingId, fn ($q) => $q->where('id', '!=', $ignorePendingId))
@@ -175,7 +183,8 @@ class PhysicianScheduleService
         return [
             'blocks' => $blocks,
             'daysOff' => $daysOff,
-            'busy' => $consults->concat($holds)->groupBy('key'),
+            'busy' => $consults->groupBy('key'),
+            'requests' => $requests->groupBy('key'),
         ];
     }
 
@@ -191,6 +200,7 @@ class PhysicianScheduleService
 
         $blocks = $ctx['blocks']->get($doctorId, collect())->where('day_of_week', $day->dayOfWeek);
         $busy = $ctx['busy']->get($doctorId . '|' . $date, collect());
+        $requested = $ctx['requests']->get($doctorId . '|' . $date, collect());
         $earliest = Carbon::now()->addMinutes(self::LEAD_MINUTES);
 
         $slots = [];
@@ -211,6 +221,7 @@ class PhysicianScheduleService
                     'to' => $this->fromMinutes($t + $len),
                     'available' => $reason === null,
                     'reason' => $reason,
+                    'requests' => $requested->filter(fn ($r) => $t < $r['to'] && $r['from'] < $t + $len)->count(),
                 ];
             }
         }

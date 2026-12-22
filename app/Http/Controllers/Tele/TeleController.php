@@ -8,12 +8,10 @@ use App\Models\Countries;
 use App\Models\Region;
 use App\Models\Province;
 use App\Models\Barangay;
-use App\Models\Doc_Type;
 use App\Models\DocCategory;
 use App\Models\DocOrderLabReq;
 use App\Models\DoctorOrder;
 use App\Models\Facility;
-use App\Models\LabRequest;
 use App\Models\Meeting;
 use App\Models\MunicipalCity;
 use App\Models\Patient;
@@ -42,6 +40,8 @@ use App\Models\PlanManagement;
 use App\Models\PatientV2;
 use App\Services\NotificationService;
 use App\Services\PhysicianScheduleService;
+use App\Services\RequestOutcomeService;
+use App\Services\TeleconsultOutcomeService;
 use Illuminate\Validation\ValidationException;
 
 class TeleController extends Controller
@@ -49,8 +49,15 @@ class TeleController extends Controller
     public function index(Request $request)
     {
         $user = Auth::user();
+        // Close unanswered requests this user sent or received before listing them
+        // (the scheduler does it every minute too, when it runs)
+        app(RequestOutcomeService::class)->expireStale($user->id, $user->id);
+        // Same for accepted consults: late, missed, never joined, paused, never ended
+        $consults = app(TeleconsultOutcomeService::class);
+        $consults->followUpFor($user->id);
         $keyword = $request->view_all ? '' : $request->date_range;
-        $data = Teleconsult::select('teleconsults.*', 'teleconsults.id as meetID', 'teleconsults.user_id as Creator', 'teleconsults.doctor_id as RequestTo', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname', 'pat.pat_birthDate as dob', 'pat.sex_code as sex', 'pat.civil_stat_code as civil_status', 'pat.id as PatID')->leftJoin('tbl_master_patient as pat', 'teleconsults.patient_id', '=', 'pat.id');
+        // Today's list keeps cancelled consults (shown as Cancelled, with the reason)
+        $data = Teleconsult::withoutGlobalScope('notCancelled')->select('teleconsults.*', 'teleconsults.id as meetID', 'teleconsults.user_id as Creator', 'teleconsults.doctor_id as RequestTo', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname', 'pat.pat_birthDate as dob', 'pat.sex_code as sex', 'pat.civil_stat_code as civil_status', 'pat.id as PatID')->leftJoin('tbl_master_patient as pat', 'teleconsults.patient_id', '=', 'pat.id');
         if ($keyword) {
             $date_start = date('Y-m-d', strtotime(explode(' - ', $request->date_range)[0]));
             $date_end = date('Y-m-d', strtotime(explode(' - ', $request->date_range)[1]));
@@ -67,35 +74,18 @@ class TeleController extends Controller
             ->orderBy('teleconsults.date_meeting', 'asc')
             ->get();
         $data->load('encoded.facility');
-        $patients = PatientV2::select(
-            'tbl_master_patient.*',
-            'bar.brg_name as barangay',
-            // 'user.email as email',
-            // 'user.username as username',
-        )
-            ->leftJoin('barangays as bar', DB::raw('CAST(bar.brg_psgc AS CHAR)'), '=', 'tbl_master_patient.bgycode')
-            // ->leftJoin('users as user', 'user.id', '=', 'tbl_master_patient.account_id')
-            // ->where('tbl_master_patient.userid', $user->id)
-            ->orderby('tbl_master_patient.pat_lname', 'asc')
-            ->get();
-
-        $keyword_past = $request->view_all_past ? '' : $request->date_range_past;
-        $data_past = Teleconsult::select('teleconsults.*', 'teleconsults.id as meetID', 'teleconsults.user_id as Creator', 'teleconsults.doctor_id as RequestTo', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname', 'pat.id as PatID')->leftJoin('tbl_master_patient as pat', 'teleconsults.patient_id', '=', 'pat.id');
-        if ($keyword_past) {
-            $date_start = date('Y-m-d', strtotime(explode(' - ', $request->date_range_past)[0]));
-            $date_end = date('Y-m-d', strtotime(explode(' - ', $request->date_range_past)[1]));
-            $data_past = $data_past->where(function ($q) use ($date_start, $date_end) {
-                $q->whereBetween('teleconsults.date_meeting', [$date_start, $date_end]);
-            });
+        // For the not started ones: is the physician in another call (then nothing
+        // is cancelled), and when it is cancelled as missed (later if a call ran over)
+        foreach ($data as $row) {
+            if ($row->isCancelled() || (int) $row->is_started || (int) $row->is_finished || !$row->from_time) {
+                continue;
+            }
+            $row->doctor_in_call = (bool) $consults->callInProgress((int) $row->doctor_id, (int) $row->id);
+            $row->cancels_at = $consults->deadlineFor($row)->format('Y-m-d H:i:s');
         }
-        $data_past = $data_past
-            ->where(function ($q) use ($user) {
-                $q->where('teleconsults.doctor_id', '=', $user->id)->orWhere('teleconsults.user_id', '=', $user->id);
-            })
-            ->whereDate('teleconsults.date_meeting', '<', Carbon::now()->toDateString())
-            ->orderBy('teleconsults.date_meeting', 'desc')
-            ->get();
-        $data_past->load('encoded.facility');
+        // For the request form's pickers only: not the whole patient and facility records
+        $patients = PatientV2::select('id', 'pat_fname', 'pat_mname', 'pat_lname')->orderBy('pat_lname', 'asc')->get();
+
         $keyword_req = $request->view_all_req ? '' : $request->date_range_req;
         $data_req = PendingMeeting::select('pending_meetings.*', 'pending_meetings.id as meetID', 'pending_meetings.created_at as reqDate', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname')->leftJoin('tbl_master_patient as pat', 'pending_meetings.patient_id', '=', 'pat.id');
         if ($keyword_req) {
@@ -117,38 +107,14 @@ class TeleController extends Controller
         $data_req->load('facility', 'patient');
         $data_my_req = PendingMeeting::select('pending_meetings.*', 'pending_meetings.id as meetID', 'pending_meetings.created_at as reqDate', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname')->leftJoin('tbl_master_patient as pat', 'pending_meetings.patient_id', '=', 'pat.id')->where('pending_meetings.user_id', '=', $user->id)->orderBy('pending_meetings.id', 'desc')->get();
         $data_my_req->load('facility', 'doctor');
-        $facilities = Facility::orderBy('facilityname', 'asc')->get();
+        $facilities = Facility::select('id', 'facilityname')->orderBy('facilityname', 'asc')->get();
         $count_req = PendingMeeting::select('pending_meetings.*', 'pending_meetings.id as meetID', 'pending_meetings.created_at as reqDate')->leftJoin('tbl_master_patient as pat', 'pending_meetings.patient_id', '=', 'pat.id')->where('pending_meetings.status', 'Pending')->where('pending_meetings.doctor_id', '=', $user->id)->count();
         $telecat = DocCategory::orderBy('category_name', 'asc')->get();
-        $labreq = LabRequest::where('req_type', 'LAB')->orderby('description', 'asc')->get();
-        $imaging = LabRequest::where('req_type', 'RAD')->orderby('description', 'asc')->get();
-        $docorder = DoctorOrder::where('doctorid', $user->id)->get();
-        $doc_type = Doc_Type::where('isactive', '1')->orderBy('doc_name', 'asc')->get();
-
-        $data_up = Teleconsult::select('teleconsults.*', 'teleconsults.id as meetID', 'teleconsults.user_id as Creator', 'teleconsults.doctor_id as RequestTo', 'pat.pat_lname as patLname', 'pat.pat_fname as patFname', 'pat.pat_mname as patMname', 'pat.pat_birthDate as dob', 'pat.sex_code as sex', 'pat.civil_stat_code as civil_status', 'pat.id as PatID')->leftJoin('tbl_master_patient as pat', 'teleconsults.patient_id', '=', 'pat.id');
-        if ($keyword) {
-            $date_start = date('Y-m-d', strtotime(explode(' - ', $request->date_range)[0]));
-            $date_end = date('Y-m-d', strtotime(explode(' - ', $request->date_range)[1]));
-            $data_up = $data_up->where(function ($q) use ($date_start, $date_end) {
-                $q->whereBetween('teleconsults.date_meeting', [$date_start, $date_end]);
-            });
-        }
-        $activeid = $user->patient ? $user->patient->id : $user->id;
-        $data_up = $data_up
-            ->where(function ($q) use ($activeid) {
-                $q->where('teleconsults.doctor_id', '=', $activeid)->orWhere('teleconsults.user_id', '=', $activeid)->orWhere('teleconsults.patient_id', '=', $activeid);
-            })
-            ->whereDate('teleconsults.date_meeting', '>=', Carbon::now()->toDateString())
-            ->orderBy('teleconsults.date_meeting', 'asc')
-            ->get();
 
         return response()->json([
             'patients' => $patients,
             'search' => $keyword,
             'data' => $data,
-            'data_up' => $data_up,
-            'pastmeetings' => $data_past,
-            'search_past' => $keyword_past,
             'facilities' => $facilities,
             'search_req' => $keyword_req,
             'data_req' => $data_req,
@@ -158,18 +124,16 @@ class TeleController extends Controller
             'active_user' => $user,
             'pending' => $count_req,
             'telecat' => $telecat,
-            'labreq' => $labreq,
-            'imaging' => $imaging,
-            'docorder' => $docorder,
-            'doc_type' => $doc_type,
             'upcome' => count($data),
         ]);
     }
 
     /**
      * Create (or edit, with meeting_id) a teleconsultation request. The requester
-     * must pick a free slot from the physician's availability; the slot is held
-     * while the request is Pending.
+     * must pick a free slot from the physician's availability. The slot is not
+     * held: other facilities may request the same time, and whichever request the
+     * physician accepts gets it (the others are declined and their requesters
+     * notified). Unanswered requests expire after RequestOutcomeService::REPLY_HOURS.
      */
     public function schedTeleStore(Request $req, PhysicianScheduleService $schedule)
     {
@@ -214,6 +178,22 @@ class TeleController extends Controller
                 ]);
             }
 
+            // One open request per requester for the same physician and time
+            $duplicate = PendingMeeting::where('user_id', $user->id)
+                ->where('doctor_id', $validated['doctor_id'])
+                ->where('status', 'Pending')
+                ->whereNull('meet_id')
+                ->whereDate('sched_date', $validated['sched_date'])
+                ->where('sched_from', '<', $slot['to'])
+                ->where('sched_to', '>', $slot['from'])
+                ->when($existing, fn ($q) => $q->whereKeyNot($existing->id))
+                ->exists();
+            if ($duplicate) {
+                throw ValidationException::withMessages([
+                    'sched_from' => 'You already have a pending request with this physician at that time.',
+                ]);
+            }
+
             $data = [
                 'user_id' => $user->id,
                 'doctor_id' => $validated['doctor_id'],
@@ -237,12 +217,23 @@ class TeleController extends Controller
             return PendingMeeting::create($data);
         });
 
+        // Other facilities waiting on the same time: the physician picks one of them
+        $competing = PendingMeeting::where('doctor_id', $meet->doctor_id)
+            ->where('status', 'Pending')
+            ->whereNull('meet_id')
+            ->whereKeyNot($meet->id)
+            ->whereDate('sched_date', $meet->sched_date)
+            ->where('sched_from', '<', $meet->sched_to)
+            ->where('sched_to', '>', $meet->sched_from)
+            ->count();
+
         // Notify AFTER successful save
         app(NotificationService::class)->notify(
             (int) $meet->doctor_id,
             'request',
             'New Teleconsultation Request',
-            trim(optional($user->facility)->facilityname . ' · ' . Carbon::parse($meet->sched_date)->format('M j') . ', ' . Carbon::parse($meet->sched_from)->format('g:i A'), ' ·'),
+            trim(optional($user->facility)->facilityname . ' · ' . Carbon::parse($meet->sched_date)->format('M j') . ', ' . Carbon::parse($meet->sched_from)->format('g:i A'), ' ·')
+                . ($competing ? ' · ' . $competing . ' other ' . ($competing === 1 ? 'request' : 'requests') . ' for this time' : ''),
             '/homes?tab=pending&request=' . $meet->id, // opens its Set Schedule dialog
             ['request_id' => $meet->id],
         );
@@ -842,7 +833,8 @@ class TeleController extends Controller
      * Accept (schedule) or decline a Pending request addressed to me.
      * On accept the requested slot is used unless the physician sends another
      * date/time; either way it must not clash with the physician's other
-     * teleconsults, held requests or unavailability. A reason is required to
+     * teleconsults or unavailability (other requests never block; accepting
+     * declines the ones at an overlapping time). A reason is required to
      * decline. The status check, the booking and the status change happen in one
      * locked transaction; notifications go out only after it commits.
      */
@@ -862,8 +854,11 @@ class TeleController extends Controller
         ]);
 
         $action = $req->action;
+        $outcomes = app(RequestOutcomeService::class);
+        // An unanswered request past its reply window can no longer be accepted
+        $outcomes->expireStale($user->id);
 
-        [$meet, $teleconsult] = DB::transaction(function () use ($id, $req, $user, $action, $schedule) {
+        [$meet, $teleconsult, $lost] = DB::transaction(function () use ($id, $req, $user, $action, $schedule, $outcomes) {
             // Same per-physician lock as booking, so accepts, bookings and emergencies serialize
             User::whereKey($user->id)->lockForUpdate()->first();
 
@@ -872,14 +867,23 @@ class TeleController extends Controller
                 abort(404, 'Request not found.');
             }
             if ($meet->status !== 'Pending') {
-                abort(409, 'This request was already ' . strtolower($meet->status) . '.');
+                $closedBecause = str_starts_with((string) $meet->remarks, RequestOutcomeService::WITHDRAWN_PREFIX)
+                    ? 'The requester withdrew this request.'
+                    : ($meet->remarks === RequestOutcomeService::RECONFIRM_EXPIRED_REMARK
+                    ? 'No new time was chosen within ' . RequestOutcomeService::RECONFIRM_HOURS . ' hours, so this re-confirmation was closed. The requester has been asked to request another time.'
+                    : (in_array($meet->remarks, [RequestOutcomeService::EXPIRED_REMARK, RequestOutcomeService::PASSED_REMARK], true)
+                    ? 'This request expired without a reply and was closed. The requester has been asked to choose another time.'
+                    : ($meet->remarks === RequestOutcomeService::LOST_REMARK
+                        ? 'You already accepted another request for this time, so this one was closed.'
+                        : 'This request was already ' . strtolower($meet->status) . '.')));
+                abort(409, $closedBecause);
             }
 
             if ($action !== 'Accept') {
                 // meet_id is kept, so a re-confirmation that is rejected stays linked to its on-hold teleconsult
                 $meet->update(['status' => 'Declined', 'remarks' => $req->remarks]);
 
-                return [$meet, null];
+                return [$meet, null, collect()];
             }
 
             if ($req->filled('date_from') && $req->filled('time')) {
@@ -915,7 +919,7 @@ class TeleController extends Controller
             }
             if ($conflict === 'booked') {
                 throw ValidationException::withMessages([
-                    'time' => 'You already have a teleconsultation or held request at that time.',
+                    'time' => 'You already have a teleconsultation at that time.',
                 ]);
             }
 
@@ -937,6 +941,10 @@ class TeleController extends Controller
                     'to_time' => $endtime,
                     'title' => $meet->title,
                     'on_hold' => 0,
+                    // New time: its reminder and "not started" notices go out again
+                    'reminded_at' => null,
+                    'late_notified_at' => null,
+                    'busy_notified_at' => null,
                 ]);
                 $teleconsult = $onHold;
             } else {
@@ -955,7 +963,10 @@ class TeleController extends Controller
 
             $meet->update(['status' => 'Accept', 'meet_id' => $teleconsult->id]);
 
-            return [$meet, $teleconsult];
+            // The time is taken now: other requests for it are closed
+            $lost = $outcomes->declineOverlapping($meet, $date, $time, $endtime);
+
+            return [$meet, $teleconsult, $lost];
         });
 
         // Notify only after the commit; NotificationService never throws
@@ -969,6 +980,7 @@ class TeleController extends Controller
                 '/homes?tab=join',
                 ['request_id' => $meet->id, 'meet_id' => $teleconsult->id],
             );
+            $outcomes->notifyLost($lost, $user);
         } else {
             app(NotificationService::class)->notify(
                 (int) $meet->user_id,
@@ -983,6 +995,8 @@ class TeleController extends Controller
         return response()->json([
             'message' => $action == 'Accept' ? 'Teleconsultation scheduled.' : 'Request declined.',
             'meet_id' => $teleconsult?->id,
+            // Other requests for the same time that were declined because of this accept
+            'declined_others' => $lost->count(),
         ]);
     }
 
@@ -1152,7 +1166,7 @@ class TeleController extends Controller
     {
         $tel = Teleconsult::find($req->consult_id);
         if (!$tel) {
-            return response()->json(['message' => 'This teleconsultation is not available. It may have been put on hold by the physician.'], 404);
+            return $this->unavailableConsult($req->consult_id);
         }
 
         return response()->json($tel);
@@ -1162,29 +1176,153 @@ class TeleController extends Controller
     {
         $user = Auth::user();
         $userfac = $user->facility?->facilityname;
+        // Not started MISSED_HOURS after its time: it is closed, not started
+        app(TeleconsultOutcomeService::class)->closeMissed($user->id);
         $tel = Teleconsult::find($req->consult_id);
-        $start_time = now();
-        if ($tel) {
-            $create_data = [
-                'is_started' => 1,
-                'start_time' => $start_time,
-            ];
-            if ($tel->user_id != $user->id) {
+        if (!$tel) {
+            return $this->unavailableConsult($req->consult_id);
+        }
+
+        $isPhysician = (int) $tel->doctor_id === (int) $user->id;
+
+        // Closed without a real consultation: nothing to enter
+        if ((int) $tel->is_finished && in_array($tel->outcome, ['no_show', 'interrupted'], true)) {
+            return response()->json([
+                'message' => $tel->outcome === 'no_show'
+                    ? 'This teleconsultation was closed because the requester did not join.'
+                    : 'This teleconsultation was closed because the physician left and did not return that day.',
+                'finished' => true,
+            ], 409);
+        }
+
+        if (!$isPhysician && $tel->paused_at) {
+            return response()->json([
+                'message' => 'The physician stepped away: ' . rtrim((string) $tel->pause_reason, '.') . '. You will be notified when they return.',
+                'paused' => true,
+            ], 409);
+        }
+
+        // Only the consult's physician starts it (also when they booked it themselves)
+        if ($isPhysician) {
+            $resumed = false;
+            if (!$tel->start_time) {
+                // Conditional (the global scope adds "not cancelled"), so a cancel
+                // landing at the same moment either wins or loses cleanly
+                $started = Teleconsult::whereKey($tel->id)->whereNull('start_time')
+                    ->update(['is_started' => 1, 'start_time' => now()]);
+                if (!$started && !Teleconsult::find($tel->id)) {
+                    return $this->unavailableConsult($req->consult_id);
+                }
+            } elseif ($tel->paused_at) {
+                $resumed = app(TeleconsultOutcomeService::class)->resume($tel);
+            }
+            if ((int) $tel->user_id !== (int) $user->id && !(int) $tel->is_finished) {
                 app(NotificationService::class)->notify(
                     (int) $tel->user_id,
                     'started',
-                    'Teleconsultation Started',
-                    $tel->title . ($userfac ? ' · ' . $userfac : '') . '. Join now.',
+                    $resumed ? 'The physician is back' : 'Teleconsultation Started',
+                    $tel->title . ($userfac ? ' · ' . $userfac : '') . ($resumed ? '. They are back in the call. Join now.' : '. Join now.'),
                     '/homes?tab=join',
                     ['meet_id' => $tel->id],
                 );
-                if (!$tel->start_time) {
-                    $tel = $tel->update($create_data);
-                }
             }
-            $tel = Teleconsult::find($req->consult_id);
+        } elseif ($tel->start_time && !(int) $tel->is_finished) {
+            // The requester (or the patient) entered the call: no reminder, no no-show
+            Teleconsult::whereKey($tel->id)->whereNull('joined_at')->update(['joined_at' => now()]);
+        }
 
-            return response()->json($tel);
+        return response()->json(Teleconsult::find($req->consult_id));
+    }
+
+    /**
+     * Cancel a teleconsult before it starts ("Can't start" for the physician,
+     * Cancel for the requester), with a reason the other side sees. With
+     * reschedule=1 the physician instead moves it back to their Pending queue
+     * to choose another time (as a day off does).
+     */
+    public function cancelConsult($id, Request $req, TeleconsultOutcomeService $consults)
+    {
+        $data = $req->validate([
+            // Copied into request remarks (varchar 255) after "Cancelled by the physician: "
+            'reason' => ['required', 'string', 'max:200'],
+            'reschedule' => ['nullable', 'boolean'],
+        ], [
+            'reason.required' => 'Please give a reason.',
+        ]);
+
+        $result = $consults->cancel((int) $id, Auth::user(), $data['reason'], $req->boolean('reschedule'));
+
+        return response()->json([
+            'message' => $result['outcome'] === 'on_hold'
+                ? 'Moved to your Pending requests. Choose another time there, or reject it.'
+                : 'Teleconsultation cancelled. The other side has been notified.',
+            'outcome' => $result['outcome'],
+        ]);
+    }
+
+    /**
+     * The physician leaves a started call with a reason the requester sees:
+     * for now (paused; Resume from Start), or with continue_later=1 to continue
+     * another day (back to their Pending queue to re-confirm a time).
+     */
+    public function leaveConsult($id, Request $req, TeleconsultOutcomeService $consults)
+    {
+        $data = $req->validate([
+            // Copied into request remarks (varchar 255) after "Physician had to leave the call: "
+            'reason' => ['required', 'string', 'max:200'],
+            'continue_later' => ['nullable', 'boolean'],
+        ], [
+            'reason.required' => 'Please give a reason.',
+        ]);
+
+        $result = $consults->leave((int) $id, Auth::user(), $data['reason'], $req->boolean('continue_later'));
+
+        return response()->json([
+            'message' => $result['outcome'] === 'on_hold'
+                ? 'Moved to your Pending requests. Choose another time there. The forms are kept.'
+                : 'Paused. Use Resume under Start when you are back. If not resumed today, it is closed.',
+            'outcome' => $result['outcome'],
+        ]);
+    }
+
+    /** "Requester didn't join": the physician closes a call nobody joined. */
+    public function noShowConsult($id, TeleconsultOutcomeService $consults)
+    {
+        $consults->markNoShow((int) $id, Auth::user());
+
+        return response()->json([
+            'message' => 'Closed: the requester did not join. They were asked to request another time. You can still write your notes in its forms.',
+            'outcome' => 'no_show',
+        ]);
+    }
+
+    /**
+     * The requester withdraws their own Pending request, with a reason the
+     * physician sees. Re-confirmations go through cancelConsult instead.
+     */
+    public function withdrawRequest($id, Request $req, RequestOutcomeService $outcomes)
+    {
+        $data = $req->validate([
+            // Copied into remarks (varchar 255) after "Withdrawn by the requester: "
+            'reason' => ['required', 'string', 'max:200'],
+        ], [
+            'reason.required' => 'Please give a reason.',
+        ]);
+
+        $outcomes->withdraw((int) $id, Auth::user(), $data['reason']);
+
+        return response()->json(['message' => 'Request withdrawn. The physician has been notified.', 'outcome' => 'withdrawn']);
+    }
+
+    /** Why a teleconsult can't be entered: cancelled (with the reason) or on hold. */
+    private function unavailableConsult($id)
+    {
+        $tel = Teleconsult::withoutGlobalScopes()->find($id);
+        if ($tel?->isCancelled()) {
+            return response()->json([
+                'message' => 'This teleconsultation was cancelled: ' . rtrim((string) $tel->cancel_reason, '.') . '.',
+                'cancelled' => true,
+            ], 409);
         }
 
         return response()->json(['message' => 'This teleconsultation is not available. It may have been put on hold by the physician.'], 404);
@@ -1228,6 +1366,18 @@ class TeleController extends Controller
             return response()->json(['message' => 'Teleconsult not found'], 404);
         }
 
+        // Closed already as nobody joined / never resumed: End on a stale call page
+        // must not turn that into a held consultation
+        if ((int) $tel->is_finished && in_array($tel->outcome, ['no_show', 'interrupted'], true)) {
+            return response()->json(['message' => 'This teleconsultation was already closed.', 'path' => null]);
+        }
+
+        // Paused: only the physician decides (Resume, or End). The requester closing
+        // their page meanwhile must not finish it.
+        if ($tel->paused_at && (int) $tel->doctor_id !== (int) $request->user()?->id) {
+            return response()->json(['message' => 'The physician stepped away and may still resume this teleconsultation.', 'paused' => true], 409);
+        }
+
         $request->validate([
             'consult_id' => 'required|integer',
             'video' => 'nullable|file|mimes:webm,mp4,mov,avi|max:51200', // now optional
@@ -1241,6 +1391,11 @@ class TeleController extends Controller
         $tel->update([
             'is_finished' => 1,
             'finish_time' => now(),
+            'outcome' => 'completed',
+            // Ended by a person after all (it may have been closed automatically first)
+            'auto_closed_at' => null,
+            'paused_at' => null,
+            'pause_reason' => null,
         ]);
 
         // Tell the other participant, so their teleconsultation list shows this as
